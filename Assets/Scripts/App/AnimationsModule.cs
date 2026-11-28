@@ -12,8 +12,8 @@ namespace TFM.App
     /// <summary>
     /// Animation (.anm) editor: the header, one row per animated value on a timeline, and a keyframe
     /// editor for the selected key. Uncompressed animations are fully editable (times, transforms,
-    /// phonemes, added/removed tracks). Files whose pose is stored compressed are shown read-only
-    /// with a warning until the quantized payload is decoded.
+    /// phonemes, added/removed tracks). Files whose pose is stored compressed are editable too once the
+    /// quantized payload is converted to Transform tracks, which the pose value's panel offers.
     /// </summary>
     public class AnimationsModule : IFormatModule, IFileOpener
     {
@@ -56,11 +56,18 @@ namespace TFM.App
 
         // ------------------------------------------------ lipsync generator
         string _lsAudio = "", _lsTemplate = "", _lsOut = "";
-        float _lsSensitivity = 0.5f;
-        float _lsMinPause = 0.12f;
-        float _lsMinKeyMs = 100f;      // the shipped lines change viseme about every 100 ms
-        int _lsSmooth = 1;
-        float _lsOpenScale = 1f;       // multiplies how far the mouth opens
+        // Defaults live in one place so the Reset button and the initial values cannot drift apart.
+        const float DefSensitivity = 0.5f;
+        const float DefMinPause = 0.12f;
+        const float DefMinKeyMs = 100f;  // the shipped lines change viseme about every 100 ms
+        const int DefSmooth = 1;
+        const float DefOpenScale = 1f;   // multiplies how far the mouth opens
+
+        float _lsSensitivity = DefSensitivity;
+        float _lsMinPause = DefMinPause;
+        float _lsMinKeyMs = DefMinKeyMs;
+        int _lsSmooth = DefSmooth;
+        float _lsOpenScale = DefOpenScale;
 
         // 0 = built-in rules, 1 = shipped pre-calibration, 2 = calibration trained here
         int _lsModelMode;
@@ -248,12 +255,111 @@ namespace TFM.App
 
         bool IsCompressed
         {
-            get
+            get { return PoseTrack() != null; }
+        }
+
+        // ================================================================ compressed pose
+        /// <summary>Decoded pose plus the figures the UI shows, computed once per pose track.</summary>
+        sealed class PoseSummary
+        {
+            public CompressedPose Pose;
+            public int BoneTracks;
+            public int Keys;
+            public int DistinctTimes;
+            public float LastTime;
+            public string Error;
+        }
+
+        PoseSummary _poseSummary;
+        MetaValue _poseSummaryNode;
+
+        AnmTrack PoseTrack()
+        {
+            if (_doc == null) return null;
+            for (int i = 0; i < _doc.Tracks.Count; i++) if (_doc.Tracks[i].IsPose) return _doc.Tracks[i];
+            return null;
+        }
+
+        /// <summary>
+        /// Decodes a pose track for display, caching the result so the GUI does not decode every repaint.
+        /// The cache is keyed on the track node, so loading another file or rebuilding the document miss it.
+        /// </summary>
+        PoseSummary PoseSummaryFor(AnmTrack pose)
+        {
+            if (pose == null) return null;
+            if (_poseSummary != null && ReferenceEquals(_poseSummaryNode, pose.Node)) return _poseSummary;
+            PoseSummary s = new PoseSummary();
+            try
             {
-                if (_doc == null) return false;
-                for (int i = 0; i < _doc.Tracks.Count; i++) if (_doc.Tracks[i].IsPose) return true;
-                return false;
+                s.Pose = _doc.DecodePose(pose);
+                if (s.Pose != null)
+                {
+                    List<CompressedPose.BoneTrack> tracks = s.Pose.BuildTracks();
+                    s.BoneTracks = tracks.Count;
+                    int keys = 0;
+                    for (int i = 0; i < tracks.Count; i++) keys += tracks[i].Times.Count;
+                    s.Keys = keys;
+                    s.DistinctTimes = 0;
+                    float last = float.MinValue;
+                    for (int i = 0; i < s.Pose.Samples.Count; i++)
+                    {
+                        float t = s.Pose.Seconds(s.Pose.Samples[i].Time);
+                        if (!Mathf.Approximately(t, last)) { s.DistinctTimes++; last = t; }
+                    }
+                    s.LastTime = s.Pose.Seconds(65535);
+                }
+                else s.Error = "the payload is empty";
             }
+            catch (Exception e) { s.Error = e.Message; }
+            _poseSummary = s;
+            _poseSummaryNode = pose.Node;
+            return s;
+        }
+
+        /// <summary>Asks first, because decompressing replaces the quantized pose with plain tracks.</summary>
+        void ConfirmDecompress()
+        {
+            AnmTrack pose = PoseTrack();
+            if (pose == null) { SetStatus("This animation has no compressed pose.", true); return; }
+            PoseSummary s = PoseSummaryFor(pose);
+            if (s == null || s.Pose == null)
+            {
+                SetStatus("Could not decode the pose: " + (s != null ? s.Error : "no data"), true);
+                return;
+            }
+            _confirm.Open("Decompress pose",
+                "Replace the quantized pose with " + s.BoneTracks + " Transform track(s) holding "
+                + s.Keys + " keyframe(s), one per animated bone? The compressed payload is removed from the"
+                + " animation; the file on disk is untouched until you save.",
+                new[] { "Decompress", "Cancel" }, c => { if (c == 0) DecompressPose(); });
+        }
+
+        void DecompressPose()
+        {
+            AnmTrack pose = PoseTrack();
+            if (pose == null) { SetStatus("This animation has no compressed pose.", true); return; }
+            try
+            {
+                List<AnmTrack> made = _doc.ConvertPoseToTransformTracks(pose, true);
+                InvalidatePoseSummary();
+                _selTrack = made.Count > 0 ? made[0] : (_doc.Tracks.Count > 0 ? _doc.Tracks[0] : null);
+                _selSample = _selTrack != null && _selTrack.Samples.Count > 0 ? _selTrack.Samples[0] : null;
+                _newKeyTime = _selSample != null ? _selSample.Time : 0f;
+                GuiUtil.ResetBuffers();
+                _phonFor = null;
+                _tab = Tab.Tracks;
+                MarkDirty("Decompressed the pose into " + made.Count + " Transform track(s).");
+            }
+            catch (Exception e)
+            {
+                SetStatus("Decompression failed: " + e.Message, true);
+            }
+        }
+
+        void InvalidatePoseSummary()
+        {
+            _poseSummary = null;
+            _poseSummaryNode = null;
         }
 
         // ================================================================ GUI
@@ -325,11 +431,26 @@ namespace TFM.App
 
             if (IsCompressed)
             {
-                GUI.color = new Color(1f, 0.55f, 0.55f);
-                GUILayout.Label("THIS FILE IS COMPRESSED AND IS NOT SUPPORTED YET", GuiUtil.Header);
+                GUILayout.BeginHorizontal();
+                GUI.color = new Color(1f, 0.55f, 0.45f);
+                GUILayout.Label("COMPRESSED POSE", GuiUtil.Header, GUILayout.Width(GuiUtil.S(150f)));
                 GUI.color = Color.white;
-                GUILayout.Label("Its pose is stored as quantized skeleton data that has not been decoded. Everything can be"
-                    + " inspected and the file saved unchanged, but the pose keyframes cannot be edited.", GuiUtil.Note);
+                PoseSummary pose = PoseSummaryFor(PoseTrack());
+                if (pose != null && pose.Pose != null)
+                {
+                    GUILayout.Label(pose.Pose.Header.BoneCount + " bones, " + pose.Pose.Samples.Count
+                        + " quantized samples over " + pose.DistinctTimes + " time(s)", GuiUtil.Note);
+                    GUILayout.FlexibleSpace();
+                    if (GUILayout.Button("Decompress pose...", GuiUtil.W(170))) ConfirmDecompress();
+                }
+                else
+                {
+                    GUILayout.Label("cannot decode the pose: " + (pose != null ? pose.Error : "no data"), GuiUtil.Note);
+                }
+                GUILayout.EndHorizontal();
+                GUILayout.Label("The skeleton pose is stored as quantized data. Decompressing turns it into one plain"
+                    + " Transform track per bone, after which the bones can be edited, retimed and played like any"
+                    + " other animation. This replaces the compressed payload in the document.", GuiUtil.Wrap);
             }
         }
 
@@ -399,8 +520,8 @@ namespace TFM.App
                 _phonFor = null;
 
                 string msg = "Loaded " + Path.GetFileName(path) + " - " + doc.Tracks.Count + " value(s)";
-                if (IsCompressed) msg += ". THIS FILE IS COMPRESSED AND IS NOT SUPPORTED YET";
-                SetStatus(msg + ".", IsCompressed || !doc.File.FullyDecoded);
+                if (IsCompressed) msg += ". Its pose is compressed: use Decompress pose to edit the bones";
+                SetStatus(msg + ".", !doc.File.FullyDecoded);
             }
             catch (MetaParseException e) { SetStatus("Could not read " + Path.GetFileName(path) + ": " + e.Message, true); }
             catch (Exception e) { SetStatus("Could not open file: " + e.Message, true); }
@@ -809,13 +930,29 @@ namespace TFM.App
             if (_selTrack.IsPose)
             {
                 GuiUtil.Space(6);
-                GUI.color = new Color(1f, 0.55f, 0.55f);
-                GUILayout.Label("THIS FILE IS COMPRESSED AND IS NOT SUPPORTED YET", GuiUtil.Header);
-                GUI.color = Color.white;
+                GUILayout.Label("Compressed skeleton pose", GuiUtil.Header);
                 MetaValue data = _selTrack.Node["#data"];
                 MetaValue size = _selTrack.Node["mDataSize"];
                 GUILayout.Label("Pose data: " + (data != null && data.Bytes != null ? data.Bytes.Length : 0) + " bytes"
                     + (size != null ? " (declared " + size.AsInt + ")" : ""), GuiUtil.Note);
+
+                PoseSummary summary = PoseSummaryFor(_selTrack);
+                if (summary == null || summary.Pose == null)
+                {
+                    GUILayout.Label("Could not decode the pose: "
+                        + (summary != null ? summary.Error : "no data"), GuiUtil.Wrap);
+                    return;
+                }
+                GUILayout.Label("Decoded: " + summary.Pose.Header.BoneCount + " bones, " + summary.Pose.Samples.Count
+                    + " samples over " + summary.DistinctTimes + " distinct time(s), timeline "
+                    + GuiUtil.Fmt(0f) + " to " + GuiUtil.Fmt(summary.LastTime) + " s, "
+                    + summary.Keys + " keyframe(s) across " + summary.BoneTracks + " bone track(s) once decompressed.",
+                    GuiUtil.Note);
+                GUI.color = new Color(1f, 0.85f, 0.6f);
+                GUILayout.Label("The keyframes below cannot be edited while the pose stays compressed: decompress it to"
+                    + " get one Transform track per bone.", GuiUtil.Wrap);
+                GUI.color = Color.white;
+                if (GUILayout.Button("Decompress pose...", GuiUtil.W(170))) ConfirmDecompress();
                 return;
             }
 
@@ -1141,10 +1278,13 @@ namespace TFM.App
         {
             GUILayout.BeginHorizontal();
             GUILayout.Label("Sensitivity", GuiUtil.W(70));
-            _lsSensitivity = GUILayout.HorizontalSlider(_lsSensitivity, 0f, 1f, GuiUtil.W(150));
+            _lsSensitivity = GuiUtil.Snap(GUILayout.HorizontalSlider(_lsSensitivity, 0f, 1f, GuiUtil.W(150)), 3);
             GUILayout.Label(GuiUtil.Fmt(_lsSensitivity), GuiUtil.W(36));
             GUILayout.Space(GuiUtil.S(10f));
             GuiUtil.LabeledFloat("Ignore pauses shorter than (s)", "anm.ls.pause", ref _lsMinPause, 180);
+            _lsMinPause = GuiUtil.Snap(_lsMinPause, 3);
+            GUILayout.Space(GuiUtil.S(10f));
+            if (GUILayout.Button("Reset to defaults", GuiUtil.W(130))) ResetLipsyncDefaults();
             GUILayout.FlexibleSpace();
             GUILayout.EndHorizontal();
 
@@ -1161,13 +1301,24 @@ namespace TFM.App
 
             GUILayout.BeginHorizontal();
             GUILayout.Label("Mouth openness", GuiUtil.W(100));
-            _lsOpenScale = GUILayout.HorizontalSlider(_lsOpenScale, 0f, 2f, GuiUtil.W(150));
+            _lsOpenScale = GuiUtil.Snap(GUILayout.HorizontalSlider(_lsOpenScale, 0f, 2f, GuiUtil.W(150)), 3);
             GUILayout.Label("x" + GuiUtil.Fmt(_lsOpenScale), GuiUtil.W(52));
             GUILayout.FlexibleSpace();
             GUILayout.EndHorizontal();
 
             GUILayout.Label("Shortest viseme and smoothing calm the mouth; openness scales how wide it opens. The shipped lines"
                 + " change viseme about every 100 ms, hold ~30 ms, fade out over ~130 ms and overlap the next key.", GuiUtil.Note);
+        }
+
+        /// <summary>Puts every lipsync slider back to the values that match the shipped lines.</summary>
+        void ResetLipsyncDefaults()
+        {
+            _lsSensitivity = DefSensitivity;
+            _lsMinPause = DefMinPause;
+            _lsMinKeyMs = DefMinKeyMs;
+            _lsSmooth = DefSmooth;
+            _lsOpenScale = DefOpenScale;
+            GuiUtil.ResetBuffers(); // drop the cached text so the pause field shows the default too
         }
 
         string ResolveInputFolder()
@@ -1418,14 +1569,6 @@ namespace TFM.App
                 GuiUtil.ResetBuffers();
             }
             GUILayout.EndHorizontal();
-
-            if (IsCompressed)
-            {
-                GuiUtil.Space(6);
-                GUI.color = new Color(1f, 0.55f, 0.55f);
-                GUILayout.Label("THIS FILE IS COMPRESSED AND IS NOT SUPPORTED YET", GuiUtil.Header);
-                GUI.color = Color.white;
-            }
 
             GuiUtil.Space(8);
             GUILayout.Label("All fields", GuiUtil.SubHeader);

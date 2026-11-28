@@ -1,25 +1,34 @@
 # Telltale Format Manipulator
 
-A Telltale Games Modding Tool
+A Telltale Games Modding Tool - a tool to view and edit properties of various formats. Mostly TWDTTDS for now, more games will be added later.
 
-WIP (including readme)
+Work in Progress.
 
 Made in Unity 6000.6.8f1 to take full advantage of all of the official AI-integration tools. Final build made in Unity 2023.1.22f1, backported for Windows 7 support.
 
-Currently supports:
+ 
 
-Archives: dump names of ttarch archives as .txt or as a binary (supposedly all games).
+### Currently supports:
 
-Bones: manipulating bones inside of the .skl directly without the need to use a 3D editor, changing their names coordinates (supposedly all games).
+**Archives**: dump names of ttarch archives as .txt or as a binary (supposedly all games).
 
-Props: reading, editing and combining .prop file properties (TWDTTDS only).
+**Bones**: manipulating bones inside of the .skl directly without the need to use a 3D editor, changing their names coordinates (supposedly all games).
 
-Chores: reading and editing (TWDTTDS only).
+**Props**: reading, editing and combining .prop file properties (TWDTTDS only).
 
-Dialogues: conversation nodes, reading and editing (TWDTTDS only).
+**Chores**: reading and editing (TWDTTDS only).
 
+**Dialogues**: conversation nodes, reading and editing (TWDTTDS only).
+
+**Animations**: reading and editing (uncompressed and compressed types), lipsync generation (TWDTTDS only).
+
+ 
 
 It was entirely vide-coded using Claude Opus model.
+
+ 
+### Credits:
+
 
 TelltaleGames_D3DMesh by RandomTBrush (https://github.com/RandomTBush/RTB-3DSMax-Scripts) was used as reference to study the .skl format. BoneNames.HashDB file was taken from TelltaleGames_D3DMesh (renamed BoneNames.HashDB.bytes).
 
@@ -27,7 +36,9 @@ TelltaleToolKit by iMrShadow (https://github.com/iMrShadow/TelltaleToolKit) was 
 
 Everything else here is made by Claude.
 
-Notes:
+ 
+
+Dev notes:
 
 Master Bank.strings.bank and *.soundeventbankmap may contain FMOD references that are currently missing from chore editor, need a solution.
 
