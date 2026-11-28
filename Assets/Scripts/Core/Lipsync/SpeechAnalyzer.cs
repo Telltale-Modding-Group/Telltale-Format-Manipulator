@@ -269,8 +269,9 @@ namespace TFM.Core.Lipsync
         /// </summary>
         /// <param name="minKeyMs">Shortest viseme, in milliseconds. The shipped data averages one key per 120 ms.</param>
         /// <param name="smoothing">How many majority-smoothing passes to run over the viseme sequence.</param>
+        /// <param name="timeOffset">Shifts every key by this many seconds; negative opens the mouth earlier.</param>
         public static List<LipKey> Analyze(AudioData audio, float sensitivity, float minPause, VisemeModel model = null,
-                                           float minKeyMs = 100f, int smoothing = 1, float openScale = 1f, bool alignPeak = false)
+                                           float minKeyMs = 100f, int smoothing = 1, float openScale = 1f, float timeOffset = 0f)
         {
             List<LipKey> keys = new List<LipKey>();
             if (audio == null || audio.Samples.Length == 0) return keys;
@@ -411,8 +412,7 @@ namespace TFM.Core.Lipsync
                 float contribution = Clamp01((0.55f + 0.30f * loud[Math.Min(n - 1, (a + b) / 2)]) * openScale);
                 keys.Add(new LipKey
                 {
-                    // alignPeak: start the key one fade-in early so full opening lands on the slot start.
-                    Time = alignPeak ? Math.Max(-0.15f, t0 - fadeIn) : t0,
+                    Time = t0,
                     FadeIn = fadeIn,
                     Hold = hold,
                     FadeOut = fadeOut,
@@ -421,6 +421,17 @@ namespace TFM.Core.Lipsync
                 });
             }
             for (int i = 0; i < pauses.Count; i++) keys.Add(PauseKey(pauses[i][0] * HopMs / 1000f, (pauses[i][1] - pauses[i][0]) * HopMs / 1000f));
+
+            // Fine-tune offset: the whole timeline moves together, speech and pauses alike.
+            if (timeOffset != 0f)
+            {
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    LipKey k = keys[i];
+                    k.Time += timeOffset;
+                    keys[i] = k;
+                }
+            }
 
             keys.Sort((a, b) => a.Time.CompareTo(b.Time));
             return keys;

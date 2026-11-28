@@ -68,8 +68,8 @@ namespace TFM.App
         float _lsMinKeyMs = DefMinKeyMs;
         int _lsSmooth = DefSmooth;
         float _lsOpenScale = DefOpenScale;
-        const bool DefAlignPeak = true;  // start each key one fade-in early so the mouth is fully open on the slot start
-        bool _lsAlignPeak = DefAlignPeak;
+        const float DefOffsetMs = -100f; // shifts the whole key timeline; tuned by ear
+        float _lsOffsetMs = DefOffsetMs;
 
         // 0 = built-in rules, 1 = shipped pre-calibration, 2 = calibration trained here
         int _lsModelMode;
@@ -105,9 +105,8 @@ namespace TFM.App
             public string OutFolder;
             public string Template;
             public bool Overwrite;
-            public float Sensitivity, MinPause, MinKeyMs, OpenScale;
+            public float Sensitivity, MinPause, MinKeyMs, OpenScale, OffsetMs;
             public int Smoothing;
-            public bool AlignPeak;
             public VisemeModel Model;
             public int Index, Ok, Failed, Skipped;
             public bool Waiting;
@@ -1309,7 +1308,13 @@ namespace TFM.App
             GUILayout.FlexibleSpace();
             GUILayout.EndHorizontal();
 
-            _lsAlignPeak = GUILayout.Toggle(_lsAlignPeak, " Open the mouth earlier (start each key one fade-in early, so it is fully open when the sound starts)");
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Audio/lip offset", GuiUtil.W(100));
+            _lsOffsetMs = Mathf.Round(GUILayout.HorizontalSlider(_lsOffsetMs, -150f, 150f, GuiUtil.W(150)) / 5f) * 5f;
+            GUILayout.Label((_lsOffsetMs > 0f ? "+" : "") + Mathf.RoundToInt(_lsOffsetMs) + " ms", GuiUtil.W(60));
+            GUILayout.Label("negative opens the mouth earlier", GuiUtil.Note);
+            GUILayout.FlexibleSpace();
+            GUILayout.EndHorizontal();
 
             GUILayout.Label("Shortest viseme and smoothing calm the mouth; openness scales how wide it opens. The shipped lines"
                 + " change viseme about every 100 ms, hold ~30 ms, fade out over ~130 ms and overlap the next key.", GuiUtil.Note);
@@ -1323,7 +1328,7 @@ namespace TFM.App
             _lsMinKeyMs = DefMinKeyMs;
             _lsSmooth = DefSmooth;
             _lsOpenScale = DefOpenScale;
-            _lsAlignPeak = DefAlignPeak;
+            _lsOffsetMs = DefOffsetMs;
             GuiUtil.ResetBuffers(); // drop the cached text so the pause field shows the default too
         }
 
@@ -1354,7 +1359,7 @@ namespace TFM.App
             {
                 if (audio == null) { SetStatus("Could not read audio: " + err, true); return; }
                 string genErr;
-                if (!GenerateLipsync(ActiveModel(), template, audio, outPath, _lsSensitivity, _lsMinPause, _lsMinKeyMs, _lsSmooth, _lsOpenScale, _lsAlignPeak, out genErr))
+                if (!GenerateLipsync(ActiveModel(), template, audio, outPath, _lsSensitivity, _lsMinPause, _lsMinKeyMs, _lsSmooth, _lsOpenScale, _lsOffsetMs, out genErr))
                 {
                     SetStatus("Generation failed: " + genErr, true);
                     return;
@@ -1389,7 +1394,7 @@ namespace TFM.App
             j.MinKeyMs = _lsMinKeyMs;
             j.Smoothing = _lsSmooth;
             j.OpenScale = _lsOpenScale;
-            j.AlignPeak = _lsAlignPeak;
+            j.OffsetMs = _lsOffsetMs;
             j.Model = ActiveModel();
             _job = j;
             _jobSummary = "";
@@ -1422,7 +1427,7 @@ namespace TFM.App
                 j.Waiting = false;
                 if (audio == null) { j.Failed++; j.LastError = Path.GetFileName(input) + ": " + err; return; }
                 string genErr;
-                if (!GenerateLipsync(j.Model, j.Template, audio, outPath, j.Sensitivity, j.MinPause, j.MinKeyMs, j.Smoothing, j.OpenScale, j.AlignPeak, out genErr))
+                if (!GenerateLipsync(j.Model, j.Template, audio, outPath, j.Sensitivity, j.MinPause, j.MinKeyMs, j.Smoothing, j.OpenScale, j.OffsetMs, out genErr))
                 {
                     j.Failed++;
                     j.LastError = Path.GetFileName(input) + ": " + genErr;
@@ -1434,7 +1439,7 @@ namespace TFM.App
         }
 
         /// <summary>Builds one lipsync file from audio, using the template's file layout.</summary>
-        static bool GenerateLipsync(VisemeModel model, string templatePath, AudioData audio, string outPath, float sensitivity, float minPause, float minKeyMs, int smoothing, float openScale, bool alignPeak, out string error)
+        static bool GenerateLipsync(VisemeModel model, string templatePath, AudioData audio, string outPath, float sensitivity, float minPause, float minKeyMs, int smoothing, float openScale, float offsetMs, out string error)
         {
             error = null;
             try
@@ -1442,7 +1447,7 @@ namespace TFM.App
                 AnmDocument tmpl = AnmDocument.Load(templatePath);
                 AnmTrack track = tmpl.FirstPhonemeTrack();
                 if (track == null) { error = "the template has no phoneme track"; return false; }
-                List<LipKey> keys = SpeechAnalyzer.Analyze(audio, sensitivity, minPause, model, minKeyMs, smoothing, openScale, alignPeak);
+                List<LipKey> keys = SpeechAnalyzer.Analyze(audio, sensitivity, minPause, model, minKeyMs, smoothing, openScale, offsetMs / 1000f);
                 if (keys.Count == 0) { error = "no speech found in the audio"; return false; }
                 if (!tmpl.ReplacePhonemeKeys(track, keys, audio.Duration)) { error = "could not write the keyframes"; return false; }
                 string dir = Path.GetDirectoryName(outPath);
