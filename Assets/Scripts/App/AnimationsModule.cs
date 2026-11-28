@@ -58,7 +58,7 @@ namespace TFM.App
         string _lsAudio = "", _lsTemplate = "", _lsOut = "";
         // Defaults live in one place so the Reset button and the initial values cannot drift apart.
         const float DefSensitivity = 0f;
-        const float DefMinPause = 0.12f;
+        const float DefMinPause = 0.3f;
         const float DefMinKeyMs = 103f;  // the shipped lines change viseme about every 100 ms
         const int DefSmooth = 2;
         const float DefOpenScale = 1f;   // multiplies how far the mouth opens
