@@ -6,8 +6,6 @@ Work in Progress.
 
 Made in Unity 6000.6.8f1 to take full advantage of all of the official AI-integration tools. Final build made in Unity 2023.1.22f1, backported for Windows 7 support.
 
- 
-
 ### Currently supports:
 
 **Archives**: dump names of ttarch archives as .txt or as a binary (supposedly all games).
@@ -22,21 +20,15 @@ Made in Unity 6000.6.8f1 to take full advantage of all of the official AI-integr
 
 **Animations**: reading and editing uncompressed types, turning compressed animations into uncompressed, lipsync generation (TWDTTDS only).
 
- 
-
 It was entirely vide-coded using Claude Opus model.
-
  
 ### Credits:
-
 
 TelltaleGames_D3DMesh by RandomTBrush (https://github.com/RandomTBush/RTB-3DSMax-Scripts) was used as reference to study the .skl format. BoneNames.HashDB file was taken from TelltaleGames_D3DMesh (renamed BoneNames.HashDB.bytes).
 
 TelltaleToolKit by iMrShadow (https://github.com/iMrShadow/TelltaleToolKit) was heavily used as part of this tool's development and format investigation.
 
 Everything else here is made by Claude.
-
- 
 
 #### Dev notes:
 
@@ -45,3 +37,5 @@ Master Bank.strings.bank and *.soundeventbankmap may contain FMOD references tha
 logic_game*.prop files in each episode contain game logic hashes, but no strings.
 
 The stirngs for game logic must be guessed or brute-forced or found in lua. Lua files such as NextTimeOn and statistics seem to contain a number of useful references.
+
+.prop editor may need some more work to support more container types.
