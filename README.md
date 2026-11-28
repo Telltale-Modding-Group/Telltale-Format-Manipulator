@@ -20,7 +20,7 @@ Made in Unity 6000.6.8f1 to take full advantage of all of the official AI-integr
 
 **Dialogues**: conversation nodes, reading and editing (TWDTTDS only).
 
-**Animations**: reading and editing (uncompressed and compressed types), lipsync generation (TWDTTDS only).
+**Animations**: reading and editing uncompressed types, turning compressed animations into uncompressed, lipsync generation (TWDTTDS only).
 
  
 
@@ -38,7 +38,7 @@ Everything else here is made by Claude.
 
  
 
-Dev notes:
+#### Dev notes:
 
 Master Bank.strings.bank and *.soundeventbankmap may contain FMOD references that are currently missing from chore editor, need a solution.
 
