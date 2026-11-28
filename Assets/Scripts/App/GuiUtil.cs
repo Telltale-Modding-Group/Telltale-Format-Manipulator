@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using TFM.Core;
@@ -213,6 +214,13 @@ namespace TFM.App
         public static string Fmt(float v)
         {
             return v.ToString("0.######", CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>Trims a slider value to <paramref name="decimals"/> places so no float noise is shown or stored.</summary>
+        public static float Snap(float v, int decimals)
+        {
+            float f = (float)Math.Pow(10, decimals);
+            return (float)Math.Round(v * f, MidpointRounding.AwayFromZero) / f;
         }
 
         public static bool TryParse(string s, out float v)

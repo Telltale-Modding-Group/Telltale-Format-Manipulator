@@ -270,7 +270,7 @@ namespace TFM.Core.Lipsync
         /// <param name="minKeyMs">Shortest viseme, in milliseconds. The shipped data averages one key per 120 ms.</param>
         /// <param name="smoothing">How many majority-smoothing passes to run over the viseme sequence.</param>
         public static List<LipKey> Analyze(AudioData audio, float sensitivity, float minPause, VisemeModel model = null,
-                                           float minKeyMs = 100f, int smoothing = 1, float openScale = 1f)
+                                           float minKeyMs = 100f, int smoothing = 1, float openScale = 1f, bool alignPeak = false)
         {
             List<LipKey> keys = new List<LipKey>();
             if (audio == null || audio.Samples.Length == 0) return keys;
@@ -411,7 +411,8 @@ namespace TFM.Core.Lipsync
                 float contribution = Clamp01((0.55f + 0.30f * loud[Math.Min(n - 1, (a + b) / 2)]) * openScale);
                 keys.Add(new LipKey
                 {
-                    Time = t0,
+                    // alignPeak: start the key one fade-in early so full opening lands on the slot start.
+                    Time = alignPeak ? Math.Max(-0.15f, t0 - fadeIn) : t0,
                     FadeIn = fadeIn,
                     Hold = hold,
                     FadeOut = fadeOut,

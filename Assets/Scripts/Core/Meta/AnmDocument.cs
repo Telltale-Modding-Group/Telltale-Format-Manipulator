@@ -19,7 +19,7 @@ namespace TFM.Core.Meta
         Scalar,
         Toggle,
         Vector,
-        /// <summary>A compressed skeleton pose: quantized sample data, not decoded yet.</summary>
+        /// <summary>A compressed skeleton pose: quantized samples, decodable to Transform tracks.</summary>
         Pose
     }
 
@@ -431,6 +431,197 @@ namespace TFM.Core.Meta
         {
             RefreshAllDerived();
             return File.Serialize();
+        }
+
+        // ------------------------------------------------------------- compressed poses
+        /// <summary>Decodes a compressed pose track's payload, or null when the track is not one.</summary>
+        public CompressedPose DecodePose(AnmTrack track)
+        {
+            if (track == null || !track.IsPose) return null;
+            MetaValue data = track.Node["#data"];
+            if (data == null || data.Bytes == null) return null;
+            return CompressedPose.Decode(data.Bytes);
+        }
+
+        /// <summary>
+        /// Converts a <c>CompressedSkeletonPoseKeys2</c> track into one plain
+        /// <c>KeyframedValue&lt;Transform&gt;</c> track per animated bone, so the pose becomes editable
+        /// and playable like the uncompressed animations in the file.
+        /// <para>
+        /// Each new track is a copy of an existing Transform track in the same file, which keeps the
+        /// exact class version the file uses, and gets the bone's name hash from the payload's own bone
+        /// table. Sample times are the payload's compressed times mapped to seconds
+        /// (see <see cref="CompressedPose.Seconds"/>). The pose track is removed when
+        /// <paramref name="removePose"/> is set.
+        /// </para>
+        /// </summary>
+        public List<AnmTrack> ConvertPoseToTransformTracks(AnmTrack poseTrack, bool removePose)
+        {
+            List<AnmTrack> created = new List<AnmTrack>();
+            CompressedPose pose = DecodePose(poseTrack);
+            if (pose == null) return created;
+            MetaValue list = ValueList;
+            if (list == null) return created;
+
+            MetaValue template = null, protoSample = null;
+            for (int i = 0; i < Tracks.Count; i++)
+            {
+                AnmTrack t = Tracks[i];
+                if (t.Kind != AnmTrackKind.Transform || t.Samples.Count == 0) continue;
+                template = t.Node;
+                protoSample = t.Samples[0].Node;
+                break;
+            }
+            // No Transform track in the file? Build the node from the layout instead of cloning.
+            int flags = 0;
+            MetaValue poseBase = BaseClassOf(poseTrack.Node);
+            MetaValue poseFlags = poseBase != null ? poseBase.FindField("mFlags") : null;
+            if (poseFlags != null) flags = poseFlags.AsInt;
+
+            List<CompressedPose.BoneTrack> bones = pose.BuildTracks();
+            MetaValue poseNode = poseTrack.Node;
+            int insertAt = list.Items.IndexOf(poseNode) + 1;
+            if (insertAt <= 0) insertAt = list.Items.Count;
+            List<MetaValue> added = new List<MetaValue>();
+
+            for (int b = 0; b < bones.Count; b++)
+            {
+                CompressedPose.BoneTrack bone = bones[b];
+                MetaValue node;
+                if (template != null)
+                {
+                    node = template.Clone();
+                    MetaValue cloneBase = BaseClassOf(node);
+                    MetaValue cloneName = cloneBase != null ? cloneBase.FindField("mName") : null;
+                    if (cloneName != null) cloneName.Bits = bone.Hash;
+                }
+                else node = NewTransformTrack(bone.Hash, flags);
+
+                MetaValue arr = node["mSamples"];
+                if (arr == null) continue;
+                arr.Items.Clear();
+                for (int k = 0; k < bone.Times.Count; k++)
+                {
+                    Quat rot = bone.Rotations[k];
+                    Vec3 trans = bone.Translations[k];
+                    MetaValue sampleNode;
+                    if (protoSample != null)
+                    {
+                        sampleNode = protoSample.Clone();
+                        AnmSample s = new AnmSample(sampleNode);
+                        s.Time = bone.Times[k];
+                        SetTransform(s.Value, rot, trans);
+                    }
+                    else sampleNode = NewTransformSample(bone.Times[k], rot, trans);
+                    arr.Items.Add(sampleNode);
+                }
+                SetBounds(node, bone);
+                list.Items.Insert(insertAt++, node);
+                added.Add(node);
+            }
+
+            if (removePose) list.Items.Remove(poseNode);
+            RebuildTracks();
+            for (int i = 0; i < Tracks.Count; i++)
+                if (added.Contains(Tracks[i].Node)) created.Add(Tracks[i]);
+            return created;
+        }
+
+        /// <summary>
+        /// Builds an empty <c>KeyframedValue&lt;Transform&gt;</c> track node. Only the members that matter
+        /// are filled in; the writer supplies defaults for the rest of the layout, so this stays valid
+        /// across the versions the game ships.
+        /// </summary>
+        static MetaValue NewTransformTrack(ulong name, int flags)
+        {
+            MetaValue iface = new MetaValue("AnimationValueInterfaceBase", MetaKind.Struct);
+            iface.Fields.Add(new MetaField("mName", MetaValue.NewHash("Symbol", name)));
+            iface.Fields.Add(new MetaField("mFlags", MetaValue.NewInt("uint32", flags)));
+            MetaValue anim = new MetaValue("AnimatedValueInterface<Transform>", MetaKind.Struct);
+            anim.Fields.Add(new MetaField("Baseclass_AnimationValueInterfaceBase", iface));
+
+            MetaValue node = new MetaValue("KeyframedValue<Transform>", MetaKind.Struct);
+            node.Fields.Add(new MetaField("Baseclass_AnimatedValueInterface<T>", anim));
+            node.Fields.Add(new MetaField("mMinVal", NewTransformNode(Quat.Identity, new Vec3())));
+            node.Fields.Add(new MetaField("mMaxVal", NewTransformNode(Quat.Identity, new Vec3())));
+            node.Fields.Add(new MetaField("mSamples",
+                new MetaValue("DCArray<KeyframedValue<Transform>::Sample>", MetaKind.Array)));
+            return node;
+        }
+
+        static MetaValue NewTransformNode(Quat rot, Vec3 trans)
+        {
+            MetaValue q = new MetaValue("Quaternion", MetaKind.Struct);
+            q.Fields.Add(new MetaField("x", MetaValue.NewFloat(rot.X)));
+            q.Fields.Add(new MetaField("y", MetaValue.NewFloat(rot.Y)));
+            q.Fields.Add(new MetaField("z", MetaValue.NewFloat(rot.Z)));
+            q.Fields.Add(new MetaField("w", MetaValue.NewFloat(rot.W)));
+            MetaValue v = new MetaValue("Vector3", MetaKind.Struct);
+            v.Fields.Add(new MetaField("x", MetaValue.NewFloat(trans.X)));
+            v.Fields.Add(new MetaField("y", MetaValue.NewFloat(trans.Y)));
+            v.Fields.Add(new MetaField("z", MetaValue.NewFloat(trans.Z)));
+            MetaValue t = new MetaValue("Transform", MetaKind.Struct);
+            t.Fields.Add(new MetaField("mRot", q));
+            t.Fields.Add(new MetaField("mTrans", v));
+            return t;
+        }
+
+        static MetaValue NewTransformSample(float time, Quat rot, Vec3 trans)
+        {
+            MetaValue s = new MetaValue("KeyframedValue<Transform>::Sample", MetaKind.Struct);
+            s.Fields.Add(new MetaField("mTime", MetaValue.NewFloat(time)));
+            s.Fields.Add(new MetaField("mbInterpolateToNextKey", MetaValue.NewBool(true)));
+            s.Fields.Add(new MetaField("mTangentMode", MetaValue.NewInt("int32", 2)));
+            s.Fields.Add(new MetaField("mValue", NewTransformNode(rot, trans)));
+            return s;
+        }
+
+        /// <summary>Component-wise min/max of a bone's keys, written into the track's mMinVal / mMaxVal.</summary>
+        static void SetBounds(MetaValue trackNode, CompressedPose.BoneTrack bone)
+        {
+            if (bone.Times.Count == 0) return;
+            MetaValue minNode = trackNode["mMinVal"], maxNode = trackNode["mMaxVal"];
+            if (minNode == null || maxNode == null) return;
+            Quat rot = bone.Rotations[0];
+            Vec3 trans = bone.Translations[0];
+            for (int i = 1; i < bone.Times.Count; i++)
+            {
+                Quat q = bone.Rotations[i];
+                Vec3 t = bone.Translations[i];
+                rot = new Quat(Math.Min(rot.X, q.X), Math.Min(rot.Y, q.Y), Math.Min(rot.Z, q.Z), Math.Min(rot.W, q.W));
+                trans = new Vec3(Math.Min(trans.X, t.X), Math.Min(trans.Y, t.Y), Math.Min(trans.Z, t.Z));
+            }
+            TrySetMin(minNode, rot, trans);
+            Quat rotMax = bone.Rotations[0];
+            Vec3 transMax = bone.Translations[0];
+            for (int i = 1; i < bone.Times.Count; i++)
+            {
+                Quat q = bone.Rotations[i];
+                Vec3 t = bone.Translations[i];
+                rotMax = new Quat(Math.Max(rotMax.X, q.X), Math.Max(rotMax.Y, q.Y), Math.Max(rotMax.Z, q.Z), Math.Max(rotMax.W, q.W));
+                transMax = new Vec3(Math.Max(transMax.X, t.X), Math.Max(transMax.Y, t.Y), Math.Max(transMax.Z, t.Z));
+            }
+            TrySetMin(maxNode, rotMax, transMax);
+        }
+
+        static void TrySetMin(MetaValue transform, Quat rot, Vec3 trans)
+        {
+            try { SetTransform(transform, rot, trans); }
+            catch (MetaParseException) { }
+        }
+
+        /// <summary>The <c>Baseclass_AnimationValueInterfaceBase</c> struct of a track node, or null.</summary>
+        static MetaValue BaseClassOf(MetaValue trackNode)
+        {
+            if (trackNode == null) return null;
+            for (int i = 0; i < trackNode.Fields.Count; i++)
+            {
+                MetaValue inner = trackNode.Fields[i].Value;
+                if (inner == null || inner.Kind != MetaKind.Struct) continue;
+                MetaValue b = inner.FindField("Baseclass_AnimationValueInterfaceBase");
+                if (b != null) return b;
+            }
+            return null;
         }
 
         // ------------------------------------------------------------- typed access
