@@ -57,6 +57,10 @@ namespace TFM.Core.Meta
             public int Key;
             /// <summary>Three stored components, or a delta relative to the running value.</summary>
             public Vec3 Values;
+            /// <summary>Byte offset in the payload of the block that holds this sample's quantized lanes.</summary>
+            public int DataOffset;
+            /// <summary>Lane (0..3) inside that block.</summary>
+            public int Lane;
 
             public bool IsRotation { get { return (Key & FlagRotation) != 0; } }
             public bool IsDelta { get { return (Key & FlagDelta) != 0; } }
@@ -77,6 +81,8 @@ namespace TFM.Core.Meta
         }
 
         public PoseHeader Header;
+        /// <summary>Copy of the payload this pose was decoded from; edits are patched into it in place.</summary>
+        public byte[] Raw;
         public readonly List<ulong> BoneHashes = new List<ulong>();
         public readonly List<PoseSample> Samples = new List<PoseSample>();
 
@@ -87,6 +93,7 @@ namespace TFM.Core.Meta
                 throw new MetaParseException("compressed pose is too short to hold a header");
             CompressedPose pose = new CompressedPose();
             pose.Header = ReadHeader(data);
+            pose.Raw = (byte[])data.Clone();
 
             int boneCount = pose.Header.BoneCount;
             if (boneCount <= 0) throw new MetaParseException("compressed pose has no bones");
@@ -119,6 +126,8 @@ namespace TFM.Core.Meta
             bool[] rotation = { false, false, true, true };
             bool[] delta = { false, true, false, true };
             Vec3[] values = new Vec3[count];
+            int[] offsets = new int[count];
+            int[] laneIdx = new int[count];
             int pos = DataStart;
             for (int family = 0; family < 4; family++)
             {
@@ -131,7 +140,7 @@ namespace TFM.Core.Meta
                     if (isRot == rotation[family] && isDelta == delta[family]) members[n++] = i;
                 }
                 if (n == 0) continue;
-                pos = ReadSection(data, pos, members, n, delta[family], keys, values, pose.Header);
+                pos = ReadSection(data, pos, members, n, delta[family], keys, values, pose.Header, offsets, laneIdx);
             }
 
             // The four sections must account for exactly SampleDataSize bytes.
@@ -146,9 +155,68 @@ namespace TFM.Core.Meta
                 s.Bone = bones[i];
                 s.Key = keys[i];
                 s.Values = values[i];
+                s.DataOffset = offsets[i];
+                s.Lane = laneIdx[i];
                 pose.Samples.Add(s);
             }
             return pose;
+        }
+
+        /// <summary>The payload bytes with every edit applied. Always the same length as the original.</summary>
+        public byte[] ToBytes() { return (byte[])Raw.Clone(); }
+
+        /// <summary>
+        /// Replaces one absolute rotation sample, re-quantizing it into the lane it was read from. The
+        /// game rebuilds w as sqrt(max(0, 1 - |v|^2)) from three stored components that the encoder keeps
+        /// inside +-1/sqrt2, so the quaternion is flipped to w >= 0 and each component is clamped to that
+        /// range. Returns true when nothing had to be clamped (the value is representable); a false
+        /// return still writes the clamped value. Delta samples are not editable here: they are
+        /// refinements composed on top of the previous absolute key.
+        /// </summary>
+        public bool SetAbsoluteRotation(int index, Quat q)
+        {
+            PoseSample s = Samples[index];
+            if (!s.IsRotation || s.IsDelta) return false;
+            q = q.Normalized();
+            if (q.W < 0f) q = new Quat(-q.X, -q.Y, -q.Z, -q.W);
+            float lim = -OmitBase;
+            bool exact = Math.Abs(q.X) <= lim && Math.Abs(q.Y) <= lim && Math.Abs(q.Z) <= lim;
+            float x = Math.Max(-lim, Math.Min(lim, q.X));
+            float y = Math.Max(-lim, Math.Min(lim, q.Y));
+            float z = Math.Max(-lim, Math.Min(lim, q.Z));
+            uint c0 = Quantize(x, AnchorBits[0]);
+            uint c1 = Quantize(y, AnchorBits[1]);
+            uint c2 = Quantize(z, AnchorBits[2]);
+
+            // Same packing the reader undoes: low bits in dword lane, high bits in dword 4 + lane.
+            uint lo = (c0 & 0x3FFu) | ((c1 & 0x7FFu) << 10) | ((c2 & 0x7FFu) << 21);
+            uint hi = ((c0 >> 10) & 0x3FFu) | (((c1 >> 11) & 0x7FFu) << 10) | (((c2 >> 11) & 0x7FFu) << 21);
+            PutU32(Raw, s.DataOffset + s.Lane * 4, lo);
+            PutU32(Raw, s.DataOffset + Word + s.Lane * 4, hi);
+
+            s.Values = new Vec3(
+                OmitBase + c0 * OmitScale / ((1 << AnchorBits[0]) - 1),
+                OmitBase + c1 * OmitScale / ((1 << AnchorBits[1]) - 1),
+                OmitBase + c2 * OmitScale / ((1 << AnchorBits[2]) - 1));
+            Samples[index] = s;
+            return exact;
+        }
+
+        static uint Quantize(float v, int bits)
+        {
+            double max = (double)((1L << bits) - 1);
+            double r = Math.Round((v - OmitBase) / (double)OmitScale * max);
+            if (r < 0.0) r = 0.0;
+            if (r > max) r = max;
+            return (uint)r;
+        }
+
+        static void PutU32(byte[] d, int at, uint v)
+        {
+            d[at] = (byte)v;
+            d[at + 1] = (byte)(v >> 8);
+            d[at + 2] = (byte)(v >> 16);
+            d[at + 3] = (byte)(v >> 24);
         }
 
         static PoseHeader ReadHeader(byte[] d)
@@ -167,7 +235,7 @@ namespace TFM.Core.Meta
         }
 
         static int ReadSection(byte[] d, int pos, int[] members, int n, bool isDelta,
-                               int[] keys, Vec3[] values, PoseHeader h)
+                               int[] keys, Vec3[] values, PoseHeader h, int[] offsets, int[] laneIdx)
         {
             int blocks = (n + 3) / 4;
             for (int b = 0; b < blocks; b++)
@@ -183,6 +251,8 @@ namespace TFM.Core.Meta
                         int at = b * 4 + i;
                         if (at >= n) break;
                         int k = keys[members[at]];
+                        offsets[members[at]] = pos - Word;
+                        laneIdx[members[at]] = i;
                         bool rot = (k & FlagRotation) != 0;
                         Vec3 lo = rot ? h.MinDeltaQ : h.MinDeltaV;
                         Vec3 rng = rot ? h.RangeDeltaQ : h.RangeDeltaV;
@@ -203,6 +273,8 @@ namespace TFM.Core.Meta
                         int at = b * 4 + i;
                         if (at >= n) break;
                         int k = keys[members[at]];
+                        offsets[members[at]] = pos - 2 * Word;
+                        laneIdx[members[at]] = i;
                         uint c0 = (uint)((w[i] & 0x3FF) | ((w[4 + i] & 0x3FF) << 10));
                         uint c1 = (uint)(((w[i] >> 10) & 0x7FF) | (((w[4 + i] >> 10) & 0x7FF) << 11));
                         uint c2 = (uint)(((w[i] >> 21) & 0x7FF) | (((w[4 + i] >> 21) & 0x7FF) << 11));

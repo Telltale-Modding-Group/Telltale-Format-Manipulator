@@ -433,6 +433,19 @@ namespace TFM.Core.Meta
             return File.Serialize();
         }
 
+        /// <summary>
+        /// Swaps in an edited pose payload of exactly the same length. The length must match because the
+        /// declared data size and the value block's buffer size both depend on it.
+        /// </summary>
+        public bool ReplacePosePayload(AnmTrack track, byte[] payload)
+        {
+            if (track == null || !track.IsPose || payload == null) return false;
+            MetaValue data = track.Node["#data"];
+            if (data == null || data.Bytes == null || data.Bytes.Length != payload.Length) return false;
+            data.Bytes = (byte[])payload.Clone();
+            return true;
+        }
+
         // ------------------------------------------------------------- compressed poses
         /// <summary>Decodes a compressed pose track's payload, or null when the track is not one.</summary>
         public CompressedPose DecodePose(AnmTrack track)
@@ -455,6 +468,11 @@ namespace TFM.Core.Meta
         /// <paramref name="removePose"/> is set.
         /// </para>
         /// </summary>
+        /// <summary>Flag word the shipped game puts on an ordinary skeleton bone track.</summary>
+        const int BoneFlags = 0x03080000;
+        /// <summary>Flag word the shipped game puts on the root bone track.</summary>
+        const int RootBoneFlags = 0x09080200;
+
         public List<AnmTrack> ConvertPoseToTransformTracks(AnmTrack poseTrack, bool removePose)
         {
             List<AnmTrack> created = new List<AnmTrack>();
@@ -463,20 +481,36 @@ namespace TFM.Core.Meta
             MetaValue list = ValueList;
             if (list == null) return created;
 
+            // The game tells a bone track from a prop track by the flag word, not by the name. Shipped
+            // animations carry 0x03080000 on ordinary bones, 0x09080200 on the root bone, and
+            // 0x04080000 on the one non-bone transform track every compressed file has. Cloning that
+            // non-bone track gave every bone the prop word, which the game ignores for a skeleton.
             MetaValue template = null, protoSample = null;
+            int rootFlags = RootBoneFlags;
+            ulong rootName = HashDatabase.Crc64("root");
+            MetaValue anyTransform = null, anySample = null;
+            HashSet<ulong> existingNames = new HashSet<ulong>();
             for (int i = 0; i < Tracks.Count; i++)
             {
                 AnmTrack t = Tracks[i];
-                if (t.Kind != AnmTrackKind.Transform || t.Samples.Count == 0) continue;
-                template = t.Node;
-                protoSample = t.Samples[0].Node;
-                break;
+                if (t.Kind != AnmTrackKind.Transform) continue;
+                existingNames.Add(t.Name);
+                if (t.Samples.Count == 0) continue;
+                if (anyTransform == null) { anyTransform = t.Node; anySample = t.Samples[0].Node; }
+                if (t.Flags == RootBoneFlags)
+                {
+                    rootFlags = t.Flags;
+                    rootName = t.Name;
+                    if (template == null) { template = t.Node; protoSample = t.Samples[0].Node; }
+                }
+                else if (t.Flags == BoneFlags && template == null)
+                {
+                    template = t.Node;
+                    protoSample = t.Samples[0].Node;
+                }
             }
-            // No Transform track in the file? Build the node from the layout instead of cloning.
-            int flags = 0;
-            MetaValue poseBase = BaseClassOf(poseTrack.Node);
-            MetaValue poseFlags = poseBase != null ? poseBase.FindField("mFlags") : null;
-            if (poseFlags != null) flags = poseFlags.AsInt;
+            if (template == null) { template = anyTransform; protoSample = anySample; }
+            // No bone track to clone? NewTransformTrack builds the node from the layout instead.
 
             List<CompressedPose.BoneTrack> bones = pose.BuildTracks();
             MetaValue poseNode = poseTrack.Node;
@@ -487,6 +521,9 @@ namespace TFM.Core.Meta
             for (int b = 0; b < bones.Count; b++)
             {
                 CompressedPose.BoneTrack bone = bones[b];
+                // A bone the file already animates uncompressed (always the root) keeps its own track.
+                if (existingNames.Contains(bone.Hash)) continue;
+                int boneFlags = bone.Hash == rootName ? rootFlags : BoneFlags;
                 MetaValue node;
                 if (template != null)
                 {
@@ -494,8 +531,10 @@ namespace TFM.Core.Meta
                     MetaValue cloneBase = BaseClassOf(node);
                     MetaValue cloneName = cloneBase != null ? cloneBase.FindField("mName") : null;
                     if (cloneName != null) cloneName.Bits = bone.Hash;
+                    MetaValue cloneFlags = cloneBase != null ? cloneBase.FindField("mFlags") : null;
+                    if (cloneFlags != null) cloneFlags.AsInt = boneFlags;
                 }
-                else node = NewTransformTrack(bone.Hash, flags);
+                else node = NewTransformTrack(bone.Hash, boneFlags);
 
                 MetaValue arr = node["mSamples"];
                 if (arr == null) continue;

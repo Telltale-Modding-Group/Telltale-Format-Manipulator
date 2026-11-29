@@ -34,7 +34,7 @@ namespace TFM.App
 
         AnmTrack _selTrack;
         AnmSample _selSample;
-        Vector2 _tlScroll, _inspScroll, _infoScroll, _trackScroll;
+        Vector2 _tlScroll, _inspScroll, _infoScroll, _trackScroll, _trackKeyScroll;
         float _pxPerSec = 120f;
         bool _snap = true;
 
@@ -515,7 +515,7 @@ namespace TFM.App
                 _dirty = false;
                 _selTrack = doc.Tracks.Count > 0 ? doc.Tracks[0] : null;
                 _selSample = _selTrack != null && _selTrack.Samples.Count > 0 ? _selTrack.Samples[0] : null;
-                _tlScroll = _inspScroll = _infoScroll = _trackScroll = Vector2.zero;
+                _tlScroll = _inspScroll = _infoScroll = _trackScroll = _trackKeyScroll = Vector2.zero;
                 _newKeyTime = _selTrack != null && _selTrack.Samples.Count > 0 ? _selTrack.Samples[0].Time : 0f;
                 _tree.Clear();
                 GuiUtil.ResetBuffers();
@@ -973,7 +973,9 @@ namespace TFM.App
             GUILayout.EndHorizontal();
             GUI.enabled = true;
 
-            _trackScroll = GUILayout.BeginScrollView(_trackScroll, GUI.skin.box);
+            // Its own scroll vector: sharing one with the value list above made each view clamp the
+            // other's position to its own content height, so a long value list snapped back to the top.
+            _trackKeyScroll = GUILayout.BeginScrollView(_trackKeyScroll, GUI.skin.box, GUILayout.ExpandHeight(true));
             if (_selTrack.Samples.Count == 0) GUILayout.Label("No keyframes.", GuiUtil.Note);
             for (int i = 0; i < _selTrack.Samples.Count; i++)
             {
