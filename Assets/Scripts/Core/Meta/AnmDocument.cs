@@ -434,14 +434,30 @@ namespace TFM.Core.Meta
         }
 
         /// <summary>
-        /// Swaps in an edited pose payload of exactly the same length. The length must match because the
-        /// declared data size and the value block's buffer size both depend on it.
+        /// Swaps in a pose payload of any length: the writer emits the payload's own length as the
+        /// hand-serialized data size, so a re-encoded pose may be larger or smaller than the original.
         /// </summary>
         public bool ReplacePosePayload(AnmTrack track, byte[] payload)
         {
             if (track == null || !track.IsPose || payload == null) return false;
             MetaValue data = track.Node["#data"];
-            if (data == null || data.Bytes == null || data.Bytes.Length != payload.Length) return false;
+            if (data == null || data.Bytes == null) return false;
+
+            // The value block declares a buffer size that follows the pose payloads: across the 463
+            // shipped poses it equals align16(payload + 4) to within one 16-byte step. Shift it by the
+            // change in aligned size, plus 16 bytes of slack, so a larger payload never outgrows it.
+            MetaValue vals = Root["#values"];
+            MetaValue buf = vals != null ? vals["bufferSize"] : null;
+            if (buf != null)
+            {
+                long oldAligned = ((long)data.Bytes.Length + 4 + 15) / 16 * 16;
+                long newAligned = ((long)payload.Length + 4 + 15) / 16 * 16;
+                long updated = (long)buf.Bits + (newAligned - oldAligned);
+                if (newAligned > oldAligned) updated += 16;
+                if (updated < 0) updated = 0;
+                buf.Bits = (ulong)updated;
+            }
+
             data.Bytes = (byte[])payload.Clone();
             return true;
         }
