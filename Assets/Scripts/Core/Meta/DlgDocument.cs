@@ -583,6 +583,106 @@ namespace TFM.Core.Meta
             return true;
         }
 
+        /// <summary>True when a node can show landb lines: an Exchange that has a line list, or a Text node.</summary>
+        public static bool CanHoldLines(MetaValue node)
+        {
+            if (node == null) return false;
+            if (node.Type == "DlgNodeText") return node["mLangResProxy"] != null;
+            return node.Type == "DlgNodeExchange" && node["#lines"] != null;
+        }
+
+        /// <summary>
+        /// Points a node at an existing landb line by id. An Exchange gets a new entry in its line list
+        /// (cloned from its first line so the layout matches, with a fresh UID, a fresh DlgObjID and a
+        /// matching mEntries row, and miNextUniqueID moved past it); a Text node has its single line replaced.
+        /// </summary>
+        public bool AddLineRef(MetaValue node, uint langId, out string why)
+        {
+            why = null;
+            if (node == null) { why = "no node"; return false; }
+            if (node.Type == "DlgNodeText")
+            {
+                MetaValue p = node["mLangResProxy"];
+                MetaValue pid = p != null ? p["mID"] : null;
+                if (pid == null) { why = "this Text node has no line field"; return false; }
+                pid.Bits = langId;
+                return true;
+            }
+            MetaValue lines = node["#lines"];
+            MetaValue map = lines != null ? lines["mLines"] : null;
+            if (map == null || map.Kind != MetaKind.Map)
+            {
+                why = "this node has no line list; only Exchange nodes that already carry a line can take more";
+                return false;
+            }
+            if (map.Items.Count == 0) { why = "the line list is empty, so there is no line to copy the layout from"; return false; }
+            MetaValue gen = lines["Baseclass_UID::Generator"];
+            MetaValue next = gen != null ? gen["miNextUniqueID"] : null;
+            if (next == null) { why = "the line list has no id counter"; return false; }
+
+            int key = next.AsInt;
+            bool clash = true;
+            while (clash)
+            {
+                clash = false;
+                for (int i = 0; i < map.Keys.Count; i++) if (map.Keys[i].AsInt == key) { key++; clash = true; break; }
+            }
+
+            MetaValue line = map.Items[0].Clone();
+            MetaValue owner = line["Baseclass_UID::Owner"];
+            if (owner != null && owner["miUniqueID"] != null) owner["miUniqueID"].AsInt = key;
+            MetaValue oid = line.Path("Baseclass_DlgObjIDOwner.mDlgObjID.mID");
+            if (oid != null) oid.Bits = NewId();
+            MetaValue proxy = line["mLangResProxy"];
+            if (proxy == null || proxy["mID"] == null) { why = "the copied line has no language reference"; return false; }
+            proxy["mID"].Bits = langId;
+
+            map.Keys.Add(MetaValue.NewInt(map.Keys[0].Type, key));
+            map.Items.Add(line);
+            next.AsInt = key + 1;
+
+            MetaValue entries = node["mEntries"];
+            if (entries != null && entries.Items != null)
+            {
+                MetaValue entry = entries.Items.Count > 0 ? entries.Items[0].Clone() : File.CreateDefault("DlgNodeExchange::Entry");
+                if (entry["mID"] != null) entry["mID"].AsInt = key;
+                if (entry["mType"] != null) entry["mType"].AsInt = 1;
+                entries.Items.Add(entry);
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Unlinks a landb line from an Exchange: removes its entry from the line list and the matching
+        /// mEntries row. The line itself stays in the language file. The last line of an Exchange and the
+        /// single line of a Text node cannot be removed; replace them instead.
+        /// </summary>
+        public bool RemoveLineRef(MetaValue node, uint langId, out string why)
+        {
+            why = null;
+            if (node == null) { why = "no node"; return false; }
+            if (node.Type == "DlgNodeText") { why = "a Text node needs its line; use Use line ID to replace it"; return false; }
+            MetaValue lines = node["#lines"];
+            MetaValue map = lines != null ? lines["mLines"] : null;
+            if (map == null || map.Kind != MetaKind.Map) { why = "this node has no line list"; return false; }
+            int at = -1;
+            for (int i = 0; i < map.Items.Count; i++)
+                if (ProxyId(map.Items[i]["mLangResProxy"]) == langId) { at = i; break; }
+            if (at < 0) { why = "the node does not use line " + langId; return false; }
+            if (map.Items.Count <= 1) { why = "an Exchange needs at least one line; add the replacement first, then remove this one"; return false; }
+            int key = map.Keys[at].AsInt;
+            map.Keys.RemoveAt(at);
+            map.Items.RemoveAt(at);
+            MetaValue entries = node["mEntries"];
+            if (entries != null && entries.Items != null)
+                for (int i = 0; i < entries.Items.Count; i++)
+                {
+                    MetaValue eid = entries.Items[i]["mID"];
+                    if (eid != null && eid.AsInt == key) { entries.Items.RemoveAt(i); break; }
+                }
+            return true;
+        }
+
         /// <summary>
         /// Removes a node from its chain and from the file. Nodes with branches are refused (their
         /// chains would be orphaned). Returns null on success, else the reason.

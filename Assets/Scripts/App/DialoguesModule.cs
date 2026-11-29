@@ -397,10 +397,17 @@ namespace TFM.App
                 float pw = Mathf.Clamp(_area.width * _panelFrac, 300f, 900f);
                 Rect canvas = GUILayoutUtility.GetRect(100f, 100f, GUILayout.ExpandWidth(true), GUILayout.ExpandHeight(true));
                 GUILayout.BeginVertical(GUI.skin.box, GUILayout.Width(pw), GUILayout.ExpandHeight(true));
-                GUILayout.Label("Properties", GuiUtil.SubHeader);
-                _inspScroll = GUILayout.BeginScrollView(_inspScroll, false, true, GUILayout.ExpandHeight(true));
-                DrawInspector();
-                GUILayout.EndScrollView();
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Toggle(!_showLang, "Node properties", GUI.skin.button, GUILayout.ExpandWidth(true)) && _showLang) { _showLang = false; GuiUtil.ResetBuffers(); }
+                if (GUILayout.Toggle(_showLang, "Language lines (landb)", GUI.skin.button, GUILayout.ExpandWidth(true)) && !_showLang) { _showLang = true; GuiUtil.ResetBuffers(); }
+                GUILayout.EndHorizontal();
+                if (_showLang) DrawLangEditor();
+                else
+                {
+                    _inspScroll = GUILayout.BeginScrollView(_inspScroll, false, true, GUILayout.ExpandHeight(true));
+                    DrawInspector();
+                    GUILayout.EndScrollView();
+                }
                 GUILayout.EndVertical();
                 GUILayout.EndHorizontal();
                 if (canvas.width > 20f && canvas.height > 20f && Event.current.type != EventType.Layout) _graph.OnGUI(canvas);
@@ -1406,7 +1413,7 @@ namespace TFM.App
             if (tid != 0)
             {
                 GUILayout.Label("Choice text", GuiUtil.SubHeader);
-                DrawLineEditor(tid);
+                DrawLineEditor(tid, null);
             }
 
             ulong first = DlgDocument.LinkId(DlgDocument.ChildLink(c));
@@ -1522,11 +1529,189 @@ namespace TFM.App
             List<uint> ids = DlgDocument.LineIds(n);
             GUILayout.Label("Lines (" + ids.Count + ")", GuiUtil.SubHeader);
             if (_lang == null) GUILayout.Label("No language file is loaded, so only the raw line ids are shown.", GuiUtil.Warning);
-            for (int i = 0; i < ids.Count; i++) DrawLineEditor(ids[i]);
+            for (int i = 0; i < ids.Count; i++) DrawLineEditor(ids[i], n);
+            if (DlgDocument.CanHoldLines(n)) DrawAddLineById(n);
+        }
+
+        // ------------------------------------------------------------ language file editor
+        bool _showLang;
+        string _langFilter = "";
+        Vector2 _langScroll, _langPageScroll;
+        uint _langSel;
+        string _langNewSpeaker = "", _langNewText = "";
+
+        static bool LangMatch(string s, string f)
+        {
+            return s != null && s.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>How many node lines in the open dialogue point at a language line (choice texts are not counted).</summary>
+        int LineUses(uint id)
+        {
+            if (_doc == null) return 0;
+            int n = 0;
+            foreach (uint u in AllLineIds()) if (u == id) n++;
+            return n;
+        }
+
+        void DrawLangEditor()
+        {
+            if (_lang == null)
+            {
+                GuiUtil.Space(10);
+                GUILayout.Label("No language file is loaded. Use [Language file...] or open a dialogue that has one.", GuiUtil.Warning);
+                return;
+            }
+            _langPageScroll = GUILayout.BeginScrollView(_langPageScroll);
+            GUILayout.Label(Path.GetFileName(_lang.Path) + "   |   " + _lang.Count + " lines"
+                + (_lang.Dirty ? "   |   unsaved changes (Save writes them)" : ""), GuiUtil.Note);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Filter", GuiUtil.W(50));
+            _langFilter = GUILayout.TextField(_langFilter ?? "", GuiUtil.MinW(160));
+            GUILayout.EndHorizontal();
+            string f = (_langFilter ?? "").Trim();
+
+            List<uint> ids = _lang.AllIds();
+            _langScroll = GUILayout.BeginScrollView(_langScroll, GUI.skin.box, GUILayout.Height(Mathf.Max(140f, _area.height * 0.4f)));
+            int shown = 0, matching = 0;
+            for (int i = 0; i < ids.Count; i++)
+            {
+                uint lid = ids[i];
+                string sp = _lang.Speaker(lid) ?? "", tx = _lang.Text(lid) ?? "";
+                if (f.Length > 0 && !LangMatch(lid.ToString(), f) && !LangMatch(sp, f) && !LangMatch(tx, f)) continue;
+                matching++;
+                if (shown >= 300) continue;
+                shown++;
+                bool sel = lid == _langSel;
+                string row = lid + "   " + (sp.Length > 0 ? sp + ": " : "") + Clip(tx, 90);
+                if (GUILayout.Toggle(sel, row, sel ? ClipRows.Selected : ClipRows.Row) && !sel) { _langSel = lid; GuiUtil.ResetBuffers(); }
+            }
+            if (matching > shown) GUILayout.Label("... " + (matching - shown) + " more: narrow the filter to reach them.", GuiUtil.Note);
+            if (matching == 0) GUILayout.Label("No lines match.", GuiUtil.Note);
+            GUILayout.EndScrollView();
+
+            if (_langSel != 0 && _lang.Has(_langSel))
+            {
+                uint id = _langSel;
+                GuiUtil.Space(6);
+                GUILayout.Label("Line " + id, GuiUtil.SubHeader);
+                uint alias = _lang.Alias(id);
+                ulong voice = _lang.VoiceHash(id);
+                GUILayout.Label("Resource name " + HashText(_lang.ResName(id)) + (alias != 0 ? "   |   alias " + alias : "")
+                    + "   |   voice " + (voice != 0 ? HashText(voice) : "(none)")
+                    + "   |   used by " + LineUses(id) + " node line(s) in the open dialogue", GuiUtil.Wrap);
+
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Speaker", GuiUtil.W(70));
+                string sp = _lang.Speaker(id) ?? "";
+                string nsp = GUILayout.TextField(sp, GuiUtil.MinW(160));
+                if (nsp != sp) { _lang.SetSpeaker(id, nsp); _graph.Invalidate(); SetStatus("Speaker changed. Save to write the language file.", false); }
+                GUILayout.EndHorizontal();
+                string tx = _lang.Text(id) ?? "";
+                string ntx = GUILayout.TextArea(tx, GUILayout.MinHeight(GuiUtil.S(60f)));
+                if (ntx != tx) { _lang.SetText(id, ntx); _graph.Invalidate(); SetStatus("Line text changed. Save to write the language file.", false); }
+                GUILayout.Label("Subtitle: " + Subtitle(ntx), GuiUtil.Note);
+                float len = _lang.LengthOverride(id);
+                if (GuiUtil.LabeledFloat("Length override (s)", "lang.len." + id, ref len, 140))
+                { _lang.SetLengthOverride(id, len); SetStatus("Length override changed. Save to write the language file.", false); }
+
+                GUILayout.BeginHorizontal();
+                bool canUse = _doc != null && _selected != null && DlgDocument.CanHoldLines(_selected);
+                GUI.enabled = canUse;
+                if (GUILayout.Button("Add to selected node", GuiUtil.W(160)))
+                {
+                    string why;
+                    if (_doc.AddLineRef(_selected, id, out why)) { _graph.Invalidate(); MarkDirty("Line " + id + " added to the selected node."); }
+                    else SetStatus("Could not add the line: " + why + ".", true);
+                }
+                GUI.enabled = true;
+                if (GUILayout.Button("Delete line", GuiUtil.W(110)))
+                {
+                    uint del = id;
+                    int uses = LineUses(del);
+                    _confirm.Open("Delete line", "Remove line " + del + " from " + Path.GetFileName(_lang.Path) + "?"
+                        + (uses > 0 ? " " + uses + " node line(s) in the open dialogue still point at it and will show as missing." : ""),
+                        new[] { "Delete", "Cancel" }, c =>
+                        {
+                            if (c != 0) return;
+                            if (_lang.RemoveLine(del)) { _langSel = 0; _graph.Invalidate(); SetStatus("Line " + del + " deleted. Save to write the language file.", false); }
+                        });
+                }
+                GUILayout.EndHorizontal();
+                if (!canUse) GUILayout.Label("Select a dialogue node (Exchange or Text) in the graph to enable Add to selected node.", GuiUtil.Note);
+            }
+
+            GuiUtil.Space(8);
+            GUILayout.Label("New line", GuiUtil.SubHeader);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Speaker", GuiUtil.W(70));
+            _langNewSpeaker = GUILayout.TextField(_langNewSpeaker ?? "", GuiUtil.MinW(160));
+            GUILayout.EndHorizontal();
+            _langNewText = GUILayout.TextArea(_langNewText ?? "", GUILayout.MinHeight(GuiUtil.S(44f)));
+            if (GUILayout.Button("Add new line to " + Path.GetFileName(_lang.Path), GuiUtil.W(260)))
+            {
+                string why;
+                uint nid = _lang.AddLine(_langNewSpeaker ?? "", _langNewText ?? "", out why);
+                if (nid == 0) SetStatus("Could not add the line: " + why + ".", true);
+                else
+                {
+                    _langSel = nid; _langNewText = ""; GuiUtil.ResetBuffers();
+                    SetStatus("Line " + nid + " added to " + Path.GetFileName(_lang.Path) + ". Save to write it.", false);
+                }
+            }
+            GUILayout.EndScrollView();
+        }
+
+        string _addLineId = "";
+
+        /// <summary>Links a node to a line that already exists in the language file, by its id.</summary>
+        void DrawAddLineById(MetaValue n)
+        {
+            bool single = n.Type == "DlgNodeText";
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(single ? "Use line ID" : "Add line by ID", GuiUtil.W(110));
+            _addLineId = GUILayout.TextField(_addLineId ?? "", GuiUtil.MinW(100));
+            if (GUILayout.Button(single ? "Set" : "Add", GuiUtil.W(60)))
+            {
+                uint id;
+                if (!uint.TryParse((_addLineId ?? "").Trim(), out id) || id == 0)
+                    SetStatus("Type the line's id as a number.", true);
+                else if (_lang == null)
+                    SetStatus("No language file is loaded, so the id cannot be checked. Load one first.", true);
+                else if (!_lang.Has(id))
+                    SetStatus("Line " + id + " is not in " + Path.GetFileName(_lang.Path) + ".", true);
+                else
+                {
+                    string why;
+                    if (_doc.AddLineRef(n, id, out why))
+                    {
+                        _addLineId = "";
+                        GuiUtil.ResetBuffers();
+                        _graph.Invalidate();
+                        MarkDirty(single ? "Node now uses line " + id + "." : "Line " + id + " added to the node.");
+                    }
+                    else SetStatus("Could not add the line: " + why + ".", true);
+                }
+            }
+            GUILayout.EndHorizontal();
         }
 
         /// <summary>Speaker and text of one line, editable when the language file has it; raw id otherwise.</summary>
-        void DrawLineEditor(uint id)
+        void DrawRemoveLine(MetaValue node, uint id)
+        {
+            if (node == null || node.Type != "DlgNodeExchange") return;
+            if (!GUILayout.Button("Remove from this node", GuiUtil.W(190))) return;
+            string why;
+            if (_doc.RemoveLineRef(node, id, out why))
+            {
+                GuiUtil.ResetBuffers();
+                _graph.Invalidate();
+                MarkDirty("Line " + id + " removed from the node (it stays in the language file).");
+            }
+            else SetStatus("Could not remove the line: " + why + ".", true);
+        }
+
+        void DrawLineEditor(uint id, MetaValue node)
         {
             GUILayout.BeginVertical(GUI.skin.box);
             if (_lang == null || !_lang.Has(id))
@@ -1535,22 +1720,24 @@ namespace TFM.App
                 GUILayout.Label(_lang == null
                     ? "No language file is open, so this line cannot be edited or added here."
                     : "Line " + id + " is not in " + Path.GetFileName(_lang.Path) + "; it cannot be edited here.", GuiUtil.Note);
+                DrawRemoveLine(node, id);
                 GUILayout.EndVertical();
                 return;
             }
+            GUILayout.Label("line " + id + "   in " + Path.GetFileName(_lang.Path), GuiUtil.Note);
             GUILayout.BeginHorizontal();
-            GUILayout.Label("line " + id, GuiUtil.Note, GuiUtil.W(110));
-            GUILayout.Label("in " + Path.GetFileName(_lang.Path), GuiUtil.Wrap);
+            GUILayout.Label("Speaker", GuiUtil.W(70));
             string sp = _lang.Speaker(id) ?? "";
-            string nsp = GUILayout.TextField(sp, GuiUtil.W(140));
+            string nsp = GUILayout.TextField(sp, GuiUtil.MinW(160));
             if (nsp != sp) { _lang.SetSpeaker(id, nsp); SetStatus("Speaker changed in the language file. Save to write it.", false); }
-            ulong voice = _lang.VoiceHash(id);
-            if (voice != 0) GUILayout.Label(HashText(voice), GuiUtil.Note);
             GUILayout.EndHorizontal();
+            ulong voice = _lang.VoiceHash(id);
+            if (voice != 0) GUILayout.Label("Voice: " + HashText(voice), GuiUtil.Wrap);
             string tx = _lang.Text(id) ?? "";
             string ntx = GUILayout.TextArea(tx, GUILayout.ExpandWidth(true));
             if (ntx != tx) { _lang.SetText(id, ntx); _graph.Invalidate(); SetStatus("Line text changed in the language file. Save to write it.", false); }
             GUILayout.Label("Subtitle: " + Subtitle(ntx), GuiUtil.Note);
+            DrawRemoveLine(node, id);
             GUILayout.EndVertical();
         }
 

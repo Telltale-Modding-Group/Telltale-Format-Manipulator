@@ -165,6 +165,69 @@ namespace TFM.Core.Meta
             return newId;
         }
 
+        /// <summary>Every line id in this file (map keys, not aliases), ascending.</summary>
+        public List<uint> AllIds()
+        {
+            List<uint> ids = new List<uint>();
+            MetaValue m = Map;
+            if (m == null || m.Kind != MetaKind.Map) return ids;
+            for (int i = 0; i < m.Keys.Count; i++) ids.Add((uint)m.Keys[i].Bits);
+            ids.Sort();
+            return ids;
+        }
+
+        /// <summary>Removes a line by its map key. Returns false when the id is not a key of this file.</summary>
+        public bool RemoveLine(uint id)
+        {
+            MetaValue m = Map;
+            if (m == null || m.Kind != MetaKind.Map) return false;
+            for (int i = 0; i < m.Keys.Count; i++)
+            {
+                if ((uint)m.Keys[i].Bits != id) continue;
+                m.Keys.RemoveAt(i);
+                m.Items.RemoveAt(i);
+                Index();
+                Dirty = true;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>Length override in seconds (0 = use the voice length), or 0 when the field is missing.</summary>
+        public float LengthOverride(uint id)
+        {
+            MetaValue r = Line(id);
+            MetaValue l = r != null ? r["mLengthOverride"] : null;
+            return l != null ? l.AsFloat : 0f;
+        }
+
+        public bool SetLengthOverride(uint id, float seconds)
+        {
+            MetaValue r = Line(id);
+            MetaValue l = r != null ? r["mLengthOverride"] : null;
+            if (l == null) return false;
+            if (l.AsFloat == seconds) return true;
+            l.AsFloat = seconds;
+            Dirty = true;
+            return true;
+        }
+
+        /// <summary>The line's resource name hash (mResName), or 0.</summary>
+        public ulong ResName(uint id)
+        {
+            MetaValue r = Line(id);
+            MetaValue n = r != null ? r["mResName"] : null;
+            return n != null ? n.Bits : 0UL;
+        }
+
+        /// <summary>The line's alias id (mIDAlias), or 0.</summary>
+        public uint Alias(uint id)
+        {
+            MetaValue r = Line(id);
+            MetaValue a = r != null ? r["mIDAlias"] : null;
+            return a != null ? (uint)a.Bits : 0u;
+        }
+
         static void Set(MetaValue res, string field, uint v)
         {
             MetaValue f = res[field];
