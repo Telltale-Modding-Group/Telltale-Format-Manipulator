@@ -65,6 +65,13 @@ namespace TFM.App
         string _findFor;
         float _panelFrac = 0.36f;
 
+        // Graph view menu ("Jumps in the tree" / "Jumps separated") and link picking.
+        static readonly string[] ViewModes = { "Jumps in the tree", "Jumps separated" };
+        bool _viewMenu;
+        Rect _viewButtonRect;
+        int _viewPending = -1;
+        MetaValue _linkSource;
+
         Dictionary<ulong, string> _choreIndex;
         string _choreIndexFor;
 
@@ -78,13 +85,29 @@ namespace TFM.App
             _tree.SymbolName = Lookup;
             _graph.Describe = DescribeBox;
             _graph.ColorOf = BoxColor;
-            _graph.OnSelect = o => { _selected = o; _inspScroll = Vector2.zero; GuiUtil.ResetBuffers(); };
+            _graph.OnSelect = o => { _selected = o; _graph.LinkMode = false; _linkSource = null; _inspScroll = Vector2.zero; GuiUtil.ResetBuffers(); };
             _graph.OnActivate = o =>
             {
                 if (o.Type == "DlgNodeJump" && o["mhJumpToDlg"] != null && o["mhJumpToDlg"].Bits != 0) { OpenOtherDialogue(o["mhJumpToDlg"].Bits); return true; }
                 return false;
             };
-            _graph.FollowJumps = PlayerPrefs.GetInt("tfm.dlg.followJumps", 0) == 1;
+            _graph.OnLinkPick = o =>
+            {
+                MetaValue src = _linkSource;
+                _linkSource = null;
+                if (src == null) return;
+                if (_doc == null || _doc.NodeById(DlgDocument.Id(o)) == null)
+                {
+                    SetStatus("Pick a node, not a branch.", true);
+                    return;
+                }
+                string r = _doc.SetNext(src, DlgDocument.Id(o));
+                _doc.Reindex();
+                _selected = src;
+                MarkDirty("Next link changed (" + r + ").");
+            };
+            // "Jumps in the tree" hangs conversations reached by a jump under that jump.
+            _graph.FollowJumps = PlayerPrefs.GetInt("tfm.dlg.followJumps", 1) == 1;
             _tree.PickHash = v => _picker.Open("Choose a name for this value", null, v.Bits, (h, n) =>
             {
                 v.Bits = h;
@@ -347,6 +370,9 @@ namespace TFM.App
         {
             _area = area;
             Event e = Event.current;
+            // While the View menu is open it owns the mouse: take the events before any control under
+            // it runs, otherwise a button beneath the menu would also fire.
+            if (_viewMenu) HandleViewMenuEvent(e);
             if (e.type == EventType.Layout || e.type == EventType.Repaint) GuiUtil.BeginFrame();
             GUILayout.BeginArea(area);
             DrawToolbar();
@@ -371,10 +397,17 @@ namespace TFM.App
                 float pw = Mathf.Clamp(_area.width * _panelFrac, 300f, 900f);
                 Rect canvas = GUILayoutUtility.GetRect(100f, 100f, GUILayout.ExpandWidth(true), GUILayout.ExpandHeight(true));
                 GUILayout.BeginVertical(GUI.skin.box, GUILayout.Width(pw), GUILayout.ExpandHeight(true));
-                GUILayout.Label("Properties", GuiUtil.SubHeader);
-                _inspScroll = GUILayout.BeginScrollView(_inspScroll, false, true, GUILayout.ExpandHeight(true));
-                DrawInspector();
-                GUILayout.EndScrollView();
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Toggle(!_showLang, "Node properties", GUI.skin.button, GUILayout.ExpandWidth(true)) && _showLang) { _showLang = false; GuiUtil.ResetBuffers(); }
+                if (GUILayout.Toggle(_showLang, "Language lines (landb)", GUI.skin.button, GUILayout.ExpandWidth(true)) && !_showLang) { _showLang = true; GuiUtil.ResetBuffers(); }
+                GUILayout.EndHorizontal();
+                if (_showLang) DrawLangEditor();
+                else
+                {
+                    _inspScroll = GUILayout.BeginScrollView(_inspScroll, false, true, GUILayout.ExpandHeight(true));
+                    DrawInspector();
+                    GUILayout.EndScrollView();
+                }
                 GUILayout.EndVertical();
                 GUILayout.EndHorizontal();
                 if (canvas.width > 20f && canvas.height > 20f && Event.current.type != EventType.Layout) _graph.OnGUI(canvas);
@@ -382,6 +415,7 @@ namespace TFM.App
             GUILayout.EndArea();
 
             Rect screen = _ctx.ScreenRect.width > 0 ? _ctx.ScreenRect : new Rect(0, 0, Screen.width, Screen.height);
+            if (_viewMenu) DrawViewMenu();
             if (_picker.IsOpen) _picker.OnGUI(screen);
             if (_nodePicker.IsOpen) _nodePicker.OnGUI(screen);
             if (_confirm.IsOpen) _confirm.OnGUI(screen);
@@ -470,7 +504,8 @@ namespace TFM.App
                 {
                     _langFolder = p;
                     PlayerPrefs.SetString(PrefLangFolder, p);
-                    if (_doc != null && _lang == null) AutoLanguage();
+                    PlayerPrefs.Save();
+                    if (_doc != null) SwitchLanguageFolder();
                 }
                 else
                 {
@@ -510,7 +545,8 @@ namespace TFM.App
                 GuiUtil.ResetBuffers();
                 _lang = null;
                 _ctx.LineText = null;
-                AutoLanguage();
+                // A folder the user picked is honoured before the dialogue's own folder.
+                AutoLanguage(!string.IsNullOrEmpty(_langFolder));
                 _graph.Invalidate();
                 // Start on the first folder's first branch.
                 for (int f = 0; f < doc.Folders.Count && _branch == null; f++)
@@ -526,19 +562,76 @@ namespace TFM.App
             catch (Exception ex) { SetStatus("Could not open file: " + ex.Message, true); }
         }
 
-        void AutoLanguage()
+        /// <summary>
+        /// Finds the language file for the loaded dialogue: "&lt;name&gt;_english.landb" next to it, else
+        /// in the chosen folder. With <paramref name="preferFolder"/> the chosen folder is searched
+        /// first and an already loaded file is replaced, so picking a folder always takes effect.
+        /// </summary>
+        void AutoLanguage(bool preferFolder = false)
         {
             List<string> extra = new List<string>();
             if (!string.IsNullOrEmpty(_langFolder)) extra.Add(_langFolder);
-            List<string> cands = LanguageDb.CandidatesFor(_doc.File.SourcePath, extra);
+            List<string> cands;
+            if (preferFolder && extra.Count > 0)
+            {
+                // Folder first: swap the search order CandidatesFor uses (dialogue folder, then extras).
+                cands = LanguageDb.CandidatesFor(_doc.File.SourcePath, null);
+                List<string> inFolder = LanguageDb.CandidatesFor(_doc.File.SourcePath, extra);
+                inFolder.RemoveAll(p => !string.Equals(Path.GetDirectoryName(p), _langFolder, StringComparison.OrdinalIgnoreCase));
+                if (inFolder.Count > 0) cands = inFolder;
+            }
+            else cands = LanguageDb.CandidatesFor(_doc.File.SourcePath, extra);
+
             if (cands.Count == 0)
             {
+                if (preferFolder)
+                    SetStatus("No language file for " + Path.GetFileNameWithoutExtension(_doc.File.SourcePath)
+                        + " in " + _langFolder + ". The one already open was kept.", true);
                 _langNote = "No language file found for " + Path.GetFileNameWithoutExtension(_doc.File.SourcePath)
                     + " (looked for " + Path.GetFileNameWithoutExtension(_doc.File.SourcePath) + "_english.landb next to the dialogue"
                     + (string.IsNullOrEmpty(_langFolder) ? "" : " and in " + _langFolder) + ").";
                 return;
             }
+            string current = _lang != null ? _lang.Path : null;
+            if (string.Equals(cands[0], current, StringComparison.OrdinalIgnoreCase))
+            {
+                if (preferFolder) SetStatus("Language file already in use: " + Path.GetFileName(cands[0]) + ".", false);
+                return;
+            }
             LoadLanguage(cands[0]);
+        }
+
+        /// <summary>
+        /// Re-resolves the language file after the folder changed. Unsaved line edits in the file
+        /// being replaced are saved first, so switching folders never loses them silently.
+        /// </summary>
+        void SwitchLanguageFolder()
+        {
+            if (_lang != null && _lang.Dirty)
+            {
+                string old = _lang.Path;
+                _confirm.Open("Unsaved language lines",
+                    "Save the changes in " + Path.GetFileName(old) + " before switching language file?",
+                    new[] { "Save", "Switch without saving", "Cancel" }, c =>
+                    {
+                        if (c == 2) return;
+                        if (c == 0)
+                        {
+                            try { _lang.Save(); }
+                            catch (Exception ex) { SetStatus("Could not save " + Path.GetFileName(old) + ": " + ex.Message, true); return; }
+                        }
+                        else _lang.Dirty = false;
+                        _ctx.RunDeferred(() => AutoLanguage(true));
+                    });
+                return;
+            }
+            AutoLanguage(true);
+        }
+
+        /// <summary>Sentence naming the file a new line went into, for status messages.</summary>
+        string LineTargetNote()
+        {
+            return _lang != null ? "New line added to " + Path.GetFileName(_lang.Path) + ". " : "";
         }
 
         void LoadLanguage(string path)
@@ -706,15 +799,15 @@ namespace TFM.App
             if (GUILayout.Button("Fit", GuiUtil.W(44))) _graph.Fit();
             if (GUILayout.Button("+", GuiUtil.W(28))) _graph.ZoomBy(1.25f);
             if (GUILayout.Button("-", GuiUtil.W(28))) _graph.ZoomBy(0.8f);
-            bool fj = GUILayout.Toggle(_graph.FollowJumps, " Follow jumps", GuiUtil.W(115));
-            if (fj != _graph.FollowJumps)
+            string viewName = ViewModes[_graph.FollowJumps ? 0 : 1];
+            if (GUILayout.Button("View: " + viewName, GuiUtil.W(178)))
             {
-                _graph.FollowJumps = fj;
-                PlayerPrefs.SetInt("tfm.dlg.followJumps", fj ? 1 : 0);
-                _graph.Invalidate();
-                _graph.Fit();
+                _viewButtonRect = GUILayoutUtility.GetLastRect();
+                _viewMenu = !_viewMenu;
             }
             _graph.ShowJumpArrows = GUILayout.Toggle(_graph.ShowJumpArrows, " Jump arrows", GuiUtil.W(110));
+            bool at = GUILayout.Toggle(_graph.ArrowsOnTop, " Arrows on top", GuiUtil.W(125));
+            if (at != _graph.ArrowsOnTop) _graph.ArrowsOnTop = at;
             bool st = GUILayout.Toggle(_showTags, " Tags", GuiUtil.W(65));
             if (st != _showTags) { _showTags = st; _graph.Invalidate(); }
             _showOutline = GUILayout.Toggle(_showOutline, " List", GuiUtil.W(60));
@@ -730,8 +823,96 @@ namespace TFM.App
                 FindNext();
             }
             GUILayout.EndHorizontal();
-            GUILayout.Label("Drag to pan, wheel to zoom, click a box to edit it, double-click a jump to follow it. Red arrows are jumps."
-                + " Follow jumps puts conversations reached by a jump under that jump.", ClipRows.Note);
+            GUILayout.Label("Drag a box to move it (view only, never saved), drag empty space to pan, wheel to zoom, click a box to"
+                + " select it, double-click a jump to follow it. Red arrows are jumps. View puts conversations reached by a jump"
+                + " under that jump (in the tree) or as their own entry under their folder (separated).", ClipRows.Note);
+        }
+
+        /// <summary>The dropdown's rectangle, in screen coordinates, from the last View button layout.</summary>
+        Rect ViewMenuRect()
+        {
+            float rowH = GuiUtil.S(22f);
+            Rect r = new Rect(_area.x + _viewButtonRect.x, _area.y + _viewButtonRect.yMax + GuiUtil.S(2f),
+                              GuiUtil.S(196f), rowH * ViewModes.Length + GuiUtil.S(8f));
+            if (r.xMax > _area.xMax - GuiUtil.S(4f)) r.x = _area.xMax - r.width - GuiUtil.S(4f);
+            return r;
+        }
+
+        /// <summary>Index of the dropdown row under <paramref name="p"/>, or -1.</summary>
+        int ViewMenuIndexAt(Vector2 p)
+        {
+            Rect r = ViewMenuRect();
+            float rowH = GuiUtil.S(22f);
+            for (int i = 0; i < ViewModes.Length; i++)
+            {
+                Rect br = new Rect(r.x + GuiUtil.S(4f), r.y + GuiUtil.S(4f) + i * rowH, r.width - GuiUtil.S(8f), rowH - GuiUtil.S(2f));
+                if (br.Contains(p)) return i;
+            }
+            return -1;
+        }
+
+        /// <summary>Mouse handling for the open dropdown: pick on release, close outside, never leak into the UI below.</summary>
+        void HandleViewMenuEvent(Event e)
+        {
+            if (e.type == EventType.MouseDown && e.button == 0)
+            {
+                int idx = ViewMenuIndexAt(e.mousePosition);
+                if (idx >= 0) { _viewPending = idx; e.Use(); return; }
+                if (!ViewMenuRect().Contains(e.mousePosition)) _viewMenu = false;
+                e.Use();
+            }
+            else if (e.type == EventType.MouseUp && e.button == 0)
+            {
+                int idx = ViewMenuIndexAt(e.mousePosition);
+                if (_viewPending >= 0 && idx == _viewPending) SetViewMode(idx);
+                _viewPending = -1;
+                _viewMenu = false;
+                e.Use();
+            }
+            else if (e.type == EventType.MouseDrag || e.type == EventType.ScrollWheel)
+            {
+                e.Use();
+            }
+        }
+
+        static void FillRect(Rect r, Color c)
+        {
+            Color old = GUI.color;
+            GUI.color = c;
+            GUI.DrawTexture(r, Texture2D.whiteTexture);
+            GUI.color = old;
+        }
+
+        /// <summary>Small dropdown under the View button; plain IMGUI so it also works in the built app.</summary>
+        void DrawViewMenu()
+        {
+            Rect r = ViewMenuRect();
+            FillRect(r, new Color(0.12f, 0.12f, 0.145f, 1f));
+            FillRect(new Rect(r.x, r.y, r.width, GuiUtil.S(1f)), new Color(0.5f, 0.5f, 0.58f, 1f));
+            FillRect(new Rect(r.x, r.yMax - GuiUtil.S(1f), r.width, GuiUtil.S(1f)), new Color(0.5f, 0.5f, 0.58f, 1f));
+            FillRect(new Rect(r.x, r.y, GuiUtil.S(1f), r.height), new Color(0.5f, 0.5f, 0.58f, 1f));
+            FillRect(new Rect(r.xMax - GuiUtil.S(1f), r.y, GuiUtil.S(1f), r.height), new Color(0.5f, 0.5f, 0.58f, 1f));
+
+            int current = _graph.FollowJumps ? 0 : 1;
+            int hover = ViewMenuIndexAt(Event.current.mousePosition);
+            float rowH = GuiUtil.S(22f);
+            for (int i = 0; i < ViewModes.Length; i++)
+            {
+                Rect br = new Rect(r.x + GuiUtil.S(4f), r.y + GuiUtil.S(4f) + i * rowH, r.width - GuiUtil.S(8f), rowH - GuiUtil.S(2f));
+                if (i == current) FillRect(br, new Color(0.26f, 0.30f, 0.40f, 1f));
+                else if (i == hover) FillRect(br, new Color(0.20f, 0.20f, 0.24f, 1f));
+                GUI.Label(new Rect(br.x + GuiUtil.S(6f), br.y + GuiUtil.S(2f), br.width - GuiUtil.S(6f), br.height),
+                    (i == current ? "> " : "   ") + ViewModes[i], GUI.skin.label);
+            }
+        }
+
+        void SetViewMode(int mode)
+        {
+            _graph.FollowJumps = mode == 0;
+            PlayerPrefs.SetInt("tfm.dlg.followJumps", _graph.FollowJumps ? 1 : 0);
+            _graph.Invalidate();
+            _graph.Fit();
+            _viewMenu = false;
         }
 
         void FindNext()
@@ -978,12 +1159,39 @@ namespace TFM.App
             GUILayout.Label(DlgDocument.Kind(n) + " node", GuiUtil.SubHeader);
             DrawIdLine(n);
 
+            // Main actions first: the field list below can be long, and these were at its end.
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Duplicate after", GuiUtil.W(130)))
+            {
+                string why;
+                MetaValue copy = _doc.DuplicateAfter(n, out why, RemapChoiceText);
+                if (copy == null) SetStatus(why, true);
+                else { _selected = copy; MarkDirty("Node duplicated after itself."); }
+            }
+            if (GUILayout.Button("Delete node", GuiUtil.W(110)))
+            {
+                _confirm.Open("Delete node", "Remove this " + DlgDocument.Kind(n) + " node and join the nodes around it?", new[] { "Delete", "Cancel" }, c =>
+                {
+                    if (c != 0) return;
+                    int jumps = CountJumpsTo(n);
+                    string r = _doc.DeleteNode(n);
+                    if (r != null) { SetStatus(r, true); return; }
+                    _selected = _branch;
+                    MarkDirty("Node deleted." + (jumps > 0 ? " Warning: " + jumps + " jump(s) targeted it by name and now go nowhere." : ""));
+                });
+            }
+            GUILayout.EndHorizontal();
+
             // Links
             ulong next = DlgDocument.LinkId(DlgDocument.NextLink(n));
+            GUILayout.Label("Next: " + (next == DlgDocument.NoneId ? "(end of chain)" : _doc.NodeById(next) != null ? Clip(NodeSummary(_doc.NodeById(next)), 90) : "missing node"), GuiUtil.Wrap);
             GUILayout.BeginHorizontal();
-            GUILayout.Label("Next: " + (next == DlgDocument.NoneId ? "(end of chain)" : _doc.NodeById(next) != null ? Clip(NodeSummary(_doc.NodeById(next)), 70) : "missing node"), GuiUtil.Wrap);
             if (GUILayout.Button("Change...", GuiUtil.W(80)))
                 PickNode("Choose the node that follows", n, id => { string r = _doc.SetNext(n, id); _doc.Reindex(); MarkDirty("Next link changed (" + r + ")."); });
+            if (GUILayout.Button(_graph.LinkMode ? "Cancel link" : "Select Link", GuiUtil.W(95))) StartLinkPick(n);
+            GUI.enabled = next != DlgDocument.NoneId;
+            if (GUILayout.Button("Clear link", GuiUtil.W(85))) ClearNextLink(n);
+            GUI.enabled = true;
             GUILayout.EndHorizontal();
 
             GuiUtil.Space(4);
@@ -1038,11 +1246,21 @@ namespace TFM.App
             List<DlgDocument.ChildSetInfo> sets = DlgDocument.ChildSets(n);
             for (int s = 0; s < sets.Count; s++)
             {
-                GUILayout.Label(sets[s].Label + " (" + sets[s].Children.Count + ")", GuiUtil.SubHeader);
-                for (int c = 0; c < sets[s].Children.Count; c++)
+                DlgDocument.ChildSetInfo set = sets[s];
+                string addType = DlgDocument.CanAddChild(set);
+                GUILayout.BeginHorizontal();
+                GUILayout.Label(set.Label + " (" + set.Children.Count + ")", GuiUtil.SubHeader);
+                if (addType != null && GUILayout.Button("Add " + BranchWord(addType) + "...", GuiUtil.W(120)))
+                    AddBranchTo(n, set);
+                GUILayout.EndHorizontal();
+                for (int c = 0; c < set.Children.Count; c++)
                 {
-                    MetaValue ch = sets[s].Children[c];
+                    MetaValue ch = set.Children[c];
+                    GUILayout.BeginHorizontal();
                     if (GUILayout.Button((c + 1) + ". " + Clip(ChildSummary(ch), 90), ClipRows.Row)) ShowBranch(ch, true);
+                    if (GUILayout.Button("dup", GuiUtil.W(34))) DuplicateBranchTo(set, ch);
+                    if (GUILayout.Button("x", GuiUtil.W(24))) RemoveBranch(set, ch);
+                    GUILayout.EndHorizontal();
                 }
             }
 
@@ -1050,29 +1268,114 @@ namespace TFM.App
 
             GuiUtil.Space(6);
             if (_tree.Draw("All fields", n, 0)) MarkDirty(null);
+        }
 
-            GuiUtil.Space(8);
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("Duplicate after", GuiUtil.W(130)))
+        /// <summary>Label for the button that adds a branch of this type.</summary>
+        static string BranchWord(string type)
+        {
+            if (type == "DlgChoice") return "choice";
+            if (type == "DlgConditionalCase") return "case";
+            if (type == "DlgNodeSequence::Element" || type == "DlgNodeParallel::PElement") return "element";
+            return "branch";
+        }
+
+        /// <summary>Adds an empty branch, with a fresh language line for a choice.</summary>
+        void AddBranchTo(MetaValue owner, DlgDocument.ChildSetInfo set)
+        {
+            string why;
+            MetaValue child = _doc.AddBranch(owner, set, out why);
+            if (child == null) { SetStatus(why ?? "Could not add a branch.", true); return; }
+            _selected = child;
+            _inspScroll = Vector2.zero;
+            ShowBranch(child, true);
+            if (child.Type != "DlgChoice") { MarkDirty("Branch added."); return; }
+
+            // A choice needs a landb line; say exactly which file gets it, or why none was made.
+            string msg;
+            bool error = false;
+            if (_lang == null)
             {
-                string why;
-                MetaValue copy = _doc.DuplicateAfter(n, out why);
-                if (copy == null) SetStatus(why, true);
-                else { _selected = copy; MarkDirty("Node duplicated after itself."); }
+                msg = "Choice added WITHOUT text: no language file is loaded for this dialogue, so no line was created."
+                    + (string.IsNullOrEmpty(_langFolder) ? " Pick the folder holding the .landb files with \"Language folder...\"."
+                                                         : " No .landb was found in " + _langFolder + ".");
+                error = true;
             }
-            if (GUILayout.Button("Delete node", GuiUtil.W(110)))
+            else
             {
-                _confirm.Open("Delete node", "Remove this " + DlgDocument.Kind(n) + " node and join the nodes around it?", new[] { "Delete", "Cancel" }, c =>
+                uint id = _lang.AddLine("", "New choice", out why);
+                if (id == 0) { msg = "Choice added, but its language line failed: " + why; error = true; }
+                else if (!DlgDocument.SetChoiceText(child, id)) { msg = "Choice added, but its text property could not be set."; error = true; }
+                else msg = LineTargetNote().Trim();
+            }
+            _dirty = true;
+            _graph.Invalidate();
+            _findFor = null;
+            _appliedSearch = null;
+            SetStatus(msg + " Save to write the file.", error);
+        }
+
+        /// <summary>Copies a branch into the same list, with its own language line for a choice.</summary>
+        void DuplicateBranchTo(DlgDocument.ChildSetInfo set, MetaValue child)
+        {
+            string why;
+            MetaValue copy = _doc.DuplicateBranch(set, child, out why, RemapChoiceText);
+            if (copy == null) { SetStatus(why ?? "Could not duplicate the branch.", true); return; }
+            uint tid = DlgDocument.ChoiceTextId(copy);
+            MarkDirty(tid != 0 && _lang != null
+                ? "Branch duplicated. Its text is a new line in " + Path.GetFileName(_lang.Path)
+                : "Branch duplicated. ");
+            _selected = copy;
+            _inspScroll = Vector2.zero;
+        }
+
+        /// <summary>Removes a branch; its nodes stay in the file but nothing reaches them.</summary>
+        void RemoveBranch(DlgDocument.ChildSetInfo set, MetaValue child)
+        {
+            DlgDocument.ChildInfo ci = _doc.ChildInfoOf(child);
+            MetaValue owner = ci != null ? ci.Owner : null;
+            _confirm.Open("Remove branch", "Remove this " + DlgDocument.Kind(child) + "? The nodes it leads to stay in the"
+                + " file, but nothing will reach them.", new[] { "Remove", "Cancel" }, c =>
                 {
                     if (c != 0) return;
-                    int jumps = CountJumpsTo(n);
-                    string r = _doc.DeleteNode(n);
-                    if (r != null) { SetStatus(r, true); return; }
-                    _selected = _branch;
-                    MarkDirty("Node deleted." + (jumps > 0 ? " Warning: " + jumps + " jump(s) targeted it by name and now go nowhere." : ""));
+                    _doc.RemoveBranch(set, child);
+                    _selected = owner;
+                    MarkDirty("Branch removed.");
                 });
+        }
+
+        /// <summary>Copies a choice's language line so a duplicated branch can be edited apart from the original.</summary>
+        uint RemapChoiceText(uint oldId)
+        {
+            if (_lang == null || !_lang.Has(oldId)) return oldId;
+            string why;
+            uint id = _lang.AddLine(_lang.Speaker(oldId), _lang.Text(oldId), out why);
+            if (id == 0) SetStatus("Choice text not copied: " + why, true);
+            return id != 0 ? id : oldId;
+        }
+
+        /// <summary>Starts (or cancels) picking the node a link should point at by clicking it in the graph.</summary>
+        void StartLinkPick(MetaValue n)
+        {
+            if (_graph.LinkMode)
+            {
+                _graph.LinkMode = false;
+                _linkSource = null;
+                SetStatus("Link selection cancelled.", false);
+                return;
             }
-            GUILayout.EndHorizontal();
+            _linkSource = n;
+            _selected = n;
+            _graph.Selected = n;
+            _graph.LinkMode = true;
+            SetStatus("Click the node that should follow this one. Escape or the button again cancels.", false);
+        }
+
+        /// <summary>Ends the chain at this node.</summary>
+        void ClearNextLink(MetaValue n)
+        {
+            string r = _doc.SetNext(n, DlgDocument.NoneId);
+            _doc.Reindex();
+            MarkDirty(r == "unchanged" ? "The chain already ended here." : "Link cleared; the chain now ends here.");
         }
 
         int CountJumpsTo(MetaValue n)
@@ -1096,11 +1399,21 @@ namespace TFM.App
             if (ci != null && _doc.FolderOfChild(c) == null)
                 GUILayout.Label(ci.Set.Label + " of " + Clip(NodeSummary(ci.Owner), 70), GuiUtil.Note);
 
+            if (ci != null)
+            {
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("Duplicate " + BranchWord(c.Type), GuiUtil.W(150)) && ci.Set != null)
+                    DuplicateBranchTo(ci.Set, c);
+                if (GUILayout.Button("Remove " + BranchWord(c.Type), GuiUtil.W(130)) && ci.Set != null)
+                    RemoveBranch(ci.Set, c);
+                GUILayout.EndHorizontal();
+            }
+
             uint tid = DlgDocument.ChoiceTextId(c);
             if (tid != 0)
             {
                 GUILayout.Label("Choice text", GuiUtil.SubHeader);
-                DrawLineEditor(tid);
+                DrawLineEditor(tid, null);
             }
 
             ulong first = DlgDocument.LinkId(DlgDocument.ChildLink(c));
@@ -1108,6 +1421,14 @@ namespace TFM.App
             GUILayout.Label("First node: " + (first == DlgDocument.NoneId ? "(none)" : _doc.NodeById(first) != null ? Clip(NodeSummary(_doc.NodeById(first)), 70) : "missing"), GuiUtil.Wrap);
             if (GUILayout.Button("Change...", GuiUtil.W(80)))
                 PickNode("Choose the first node of this branch", null, id => { string r = _doc.SetChildLink(c, id); _doc.Reindex(); MarkDirty("Branch relinked (" + r + ")."); });
+            GUI.enabled = first != DlgDocument.NoneId;
+            if (GUILayout.Button("Clear link", GuiUtil.W(85)))
+            {
+                string r = _doc.SetChildLink(c, DlgDocument.NoneId);
+                _doc.Reindex();
+                MarkDirty(r == "unchanged" ? "This branch was already empty." : "Branch link cleared; it now leads nowhere.");
+            }
+            GUI.enabled = true;
             GUILayout.EndHorizontal();
 
             if (DlgDocument.ConditionSet(c) != null) DrawConditionSet(c, "The branch is available only when these conditions are met");
@@ -1208,31 +1529,215 @@ namespace TFM.App
             List<uint> ids = DlgDocument.LineIds(n);
             GUILayout.Label("Lines (" + ids.Count + ")", GuiUtil.SubHeader);
             if (_lang == null) GUILayout.Label("No language file is loaded, so only the raw line ids are shown.", GuiUtil.Warning);
-            for (int i = 0; i < ids.Count; i++) DrawLineEditor(ids[i]);
+            for (int i = 0; i < ids.Count; i++) DrawLineEditor(ids[i], n);
+            if (DlgDocument.CanHoldLines(n)) DrawAddLineById(n);
+        }
+
+        // ------------------------------------------------------------ language file editor
+        bool _showLang;
+        string _langFilter = "";
+        Vector2 _langScroll, _langPageScroll;
+        uint _langSel;
+        string _langNewSpeaker = "", _langNewText = "";
+
+        static bool LangMatch(string s, string f)
+        {
+            return s != null && s.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>How many node lines in the open dialogue point at a language line (choice texts are not counted).</summary>
+        int LineUses(uint id)
+        {
+            if (_doc == null) return 0;
+            int n = 0;
+            foreach (uint u in AllLineIds()) if (u == id) n++;
+            return n;
+        }
+
+        void DrawLangEditor()
+        {
+            if (_lang == null)
+            {
+                GuiUtil.Space(10);
+                GUILayout.Label("No language file is loaded. Use [Language file...] or open a dialogue that has one.", GuiUtil.Warning);
+                return;
+            }
+            _langPageScroll = GUILayout.BeginScrollView(_langPageScroll);
+            GUILayout.Label(Path.GetFileName(_lang.Path) + "   |   " + _lang.Count + " lines"
+                + (_lang.Dirty ? "   |   unsaved changes (Save writes them)" : ""), GuiUtil.Note);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Filter", GuiUtil.W(50));
+            _langFilter = GUILayout.TextField(_langFilter ?? "", GuiUtil.MinW(160));
+            GUILayout.EndHorizontal();
+            string f = (_langFilter ?? "").Trim();
+
+            List<uint> ids = _lang.AllIds();
+            _langScroll = GUILayout.BeginScrollView(_langScroll, GUI.skin.box, GUILayout.Height(Mathf.Max(140f, _area.height * 0.4f)));
+            int shown = 0, matching = 0;
+            for (int i = 0; i < ids.Count; i++)
+            {
+                uint lid = ids[i];
+                string sp = _lang.Speaker(lid) ?? "", tx = _lang.Text(lid) ?? "";
+                if (f.Length > 0 && !LangMatch(lid.ToString(), f) && !LangMatch(sp, f) && !LangMatch(tx, f)) continue;
+                matching++;
+                if (shown >= 300) continue;
+                shown++;
+                bool sel = lid == _langSel;
+                string row = lid + "   " + (sp.Length > 0 ? sp + ": " : "") + Clip(tx, 90);
+                if (GUILayout.Toggle(sel, row, sel ? ClipRows.Selected : ClipRows.Row) && !sel) { _langSel = lid; GuiUtil.ResetBuffers(); }
+            }
+            if (matching > shown) GUILayout.Label("... " + (matching - shown) + " more: narrow the filter to reach them.", GuiUtil.Note);
+            if (matching == 0) GUILayout.Label("No lines match.", GuiUtil.Note);
+            GUILayout.EndScrollView();
+
+            if (_langSel != 0 && _lang.Has(_langSel))
+            {
+                uint id = _langSel;
+                GuiUtil.Space(6);
+                GUILayout.Label("Line " + id, GuiUtil.SubHeader);
+                uint alias = _lang.Alias(id);
+                ulong voice = _lang.VoiceHash(id);
+                GUILayout.Label("Resource name " + HashText(_lang.ResName(id)) + (alias != 0 ? "   |   alias " + alias : "")
+                    + "   |   voice " + (voice != 0 ? HashText(voice) : "(none)")
+                    + "   |   used by " + LineUses(id) + " node line(s) in the open dialogue", GuiUtil.Wrap);
+
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Speaker", GuiUtil.W(70));
+                string sp = _lang.Speaker(id) ?? "";
+                string nsp = GUILayout.TextField(sp, GuiUtil.MinW(160));
+                if (nsp != sp) { _lang.SetSpeaker(id, nsp); _graph.Invalidate(); SetStatus("Speaker changed. Save to write the language file.", false); }
+                GUILayout.EndHorizontal();
+                string tx = _lang.Text(id) ?? "";
+                string ntx = GUILayout.TextArea(tx, GUILayout.MinHeight(GuiUtil.S(60f)));
+                if (ntx != tx) { _lang.SetText(id, ntx); _graph.Invalidate(); SetStatus("Line text changed. Save to write the language file.", false); }
+                GUILayout.Label("Subtitle: " + Subtitle(ntx), GuiUtil.Note);
+                float len = _lang.LengthOverride(id);
+                if (GuiUtil.LabeledFloat("Length override (s)", "lang.len." + id, ref len, 140))
+                { _lang.SetLengthOverride(id, len); SetStatus("Length override changed. Save to write the language file.", false); }
+
+                GUILayout.BeginHorizontal();
+                bool canUse = _doc != null && _selected != null && DlgDocument.CanHoldLines(_selected);
+                GUI.enabled = canUse;
+                if (GUILayout.Button("Add to selected node", GuiUtil.W(160)))
+                {
+                    string why;
+                    if (_doc.AddLineRef(_selected, id, out why)) { _graph.Invalidate(); MarkDirty("Line " + id + " added to the selected node."); }
+                    else SetStatus("Could not add the line: " + why + ".", true);
+                }
+                GUI.enabled = true;
+                if (GUILayout.Button("Delete line", GuiUtil.W(110)))
+                {
+                    uint del = id;
+                    int uses = LineUses(del);
+                    _confirm.Open("Delete line", "Remove line " + del + " from " + Path.GetFileName(_lang.Path) + "?"
+                        + (uses > 0 ? " " + uses + " node line(s) in the open dialogue still point at it and will show as missing." : ""),
+                        new[] { "Delete", "Cancel" }, c =>
+                        {
+                            if (c != 0) return;
+                            if (_lang.RemoveLine(del)) { _langSel = 0; _graph.Invalidate(); SetStatus("Line " + del + " deleted. Save to write the language file.", false); }
+                        });
+                }
+                GUILayout.EndHorizontal();
+                if (!canUse) GUILayout.Label("Select a dialogue node (Exchange or Text) in the graph to enable Add to selected node.", GuiUtil.Note);
+            }
+
+            GuiUtil.Space(8);
+            GUILayout.Label("New line", GuiUtil.SubHeader);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Speaker", GuiUtil.W(70));
+            _langNewSpeaker = GUILayout.TextField(_langNewSpeaker ?? "", GuiUtil.MinW(160));
+            GUILayout.EndHorizontal();
+            _langNewText = GUILayout.TextArea(_langNewText ?? "", GUILayout.MinHeight(GuiUtil.S(44f)));
+            if (GUILayout.Button("Add new line to " + Path.GetFileName(_lang.Path), GuiUtil.W(260)))
+            {
+                string why;
+                uint nid = _lang.AddLine(_langNewSpeaker ?? "", _langNewText ?? "", out why);
+                if (nid == 0) SetStatus("Could not add the line: " + why + ".", true);
+                else
+                {
+                    _langSel = nid; _langNewText = ""; GuiUtil.ResetBuffers();
+                    SetStatus("Line " + nid + " added to " + Path.GetFileName(_lang.Path) + ". Save to write it.", false);
+                }
+            }
+            GUILayout.EndScrollView();
+        }
+
+        string _addLineId = "";
+
+        /// <summary>Links a node to a line that already exists in the language file, by its id.</summary>
+        void DrawAddLineById(MetaValue n)
+        {
+            bool single = n.Type == "DlgNodeText";
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(single ? "Use line ID" : "Add line by ID", GuiUtil.W(110));
+            _addLineId = GUILayout.TextField(_addLineId ?? "", GuiUtil.MinW(100));
+            if (GUILayout.Button(single ? "Set" : "Add", GuiUtil.W(60)))
+            {
+                uint id;
+                if (!uint.TryParse((_addLineId ?? "").Trim(), out id) || id == 0)
+                    SetStatus("Type the line's id as a number.", true);
+                else if (_lang == null)
+                    SetStatus("No language file is loaded, so the id cannot be checked. Load one first.", true);
+                else if (!_lang.Has(id))
+                    SetStatus("Line " + id + " is not in " + Path.GetFileName(_lang.Path) + ".", true);
+                else
+                {
+                    string why;
+                    if (_doc.AddLineRef(n, id, out why))
+                    {
+                        _addLineId = "";
+                        GuiUtil.ResetBuffers();
+                        _graph.Invalidate();
+                        MarkDirty(single ? "Node now uses line " + id + "." : "Line " + id + " added to the node.");
+                    }
+                    else SetStatus("Could not add the line: " + why + ".", true);
+                }
+            }
+            GUILayout.EndHorizontal();
         }
 
         /// <summary>Speaker and text of one line, editable when the language file has it; raw id otherwise.</summary>
-        void DrawLineEditor(uint id)
+        void DrawRemoveLine(MetaValue node, uint id)
+        {
+            if (node == null || node.Type != "DlgNodeExchange") return;
+            if (!GUILayout.Button("Remove from this node", GuiUtil.W(190))) return;
+            string why;
+            if (_doc.RemoveLineRef(node, id, out why))
+            {
+                GuiUtil.ResetBuffers();
+                _graph.Invalidate();
+                MarkDirty("Line " + id + " removed from the node (it stays in the language file).");
+            }
+            else SetStatus("Could not remove the line: " + why + ".", true);
+        }
+
+        void DrawLineEditor(uint id, MetaValue node)
         {
             GUILayout.BeginVertical(GUI.skin.box);
             if (_lang == null || !_lang.Has(id))
             {
                 GUILayout.Label(LineText(id), GuiUtil.Warning);
+                GUILayout.Label(_lang == null
+                    ? "No language file is open, so this line cannot be edited or added here."
+                    : "Line " + id + " is not in " + Path.GetFileName(_lang.Path) + "; it cannot be edited here.", GuiUtil.Note);
+                DrawRemoveLine(node, id);
                 GUILayout.EndVertical();
                 return;
             }
+            GUILayout.Label("line " + id + "   in " + Path.GetFileName(_lang.Path), GuiUtil.Note);
             GUILayout.BeginHorizontal();
-            GUILayout.Label("line " + id, GuiUtil.Note, GuiUtil.W(110));
+            GUILayout.Label("Speaker", GuiUtil.W(70));
             string sp = _lang.Speaker(id) ?? "";
-            string nsp = GUILayout.TextField(sp, GuiUtil.W(140));
+            string nsp = GUILayout.TextField(sp, GuiUtil.MinW(160));
             if (nsp != sp) { _lang.SetSpeaker(id, nsp); SetStatus("Speaker changed in the language file. Save to write it.", false); }
-            ulong voice = _lang.VoiceHash(id);
-            if (voice != 0) GUILayout.Label(HashText(voice), GuiUtil.Note);
             GUILayout.EndHorizontal();
+            ulong voice = _lang.VoiceHash(id);
+            if (voice != 0) GUILayout.Label("Voice: " + HashText(voice), GuiUtil.Wrap);
             string tx = _lang.Text(id) ?? "";
             string ntx = GUILayout.TextArea(tx, GUILayout.ExpandWidth(true));
             if (ntx != tx) { _lang.SetText(id, ntx); _graph.Invalidate(); SetStatus("Line text changed in the language file. Save to write it.", false); }
             GUILayout.Label("Subtitle: " + Subtitle(ntx), GuiUtil.Note);
+            DrawRemoveLine(node, id);
             GUILayout.EndVertical();
         }
 

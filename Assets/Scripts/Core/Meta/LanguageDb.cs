@@ -106,6 +106,140 @@ namespace TFM.Core.Meta
             return v != null ? v.Bits : 0;
         }
 
+        /// <summary>
+        /// Adds a line by copying an existing entry. New ids continue from the highest id in this file,
+        /// which keeps them inside the project's id space; the voice and animation handles are cleared.
+        /// Returns 0 and a reason when the file has no entry to copy.
+        /// </summary>
+        public uint AddLine(string speaker, string text, out string why)
+        {
+            why = null;
+            MetaValue map = Map;
+            if (map == null || map.Kind != MetaKind.Map || map.Items.Count == 0)
+            {
+                why = "the language file has no entries to copy";
+                return 0;
+            }
+            uint max = 0;
+            for (int i = 0; i < map.Items.Count; i++)
+            {
+                uint id = (uint)map.Keys[i].Bits;
+                if (id > max) max = id;
+            }
+            uint newId = max + 1;
+            while (Has(newId)) newId++;
+
+            MetaValue tpl = null;
+            for (int i = 0; i < map.Items.Count; i++)
+                if (map.Items[i]["mResolvedLocalData"] != null) { tpl = map.Items[i]; break; }
+            if (tpl == null)
+            {
+                why = "no entry has resolved text to copy";
+                return 0;
+            }
+
+            MetaValue res = tpl.Clone();
+            Set(res, "mID", newId);
+            Set(res, "mIDAlias", 0u);
+            Set(res, "mhAnimation", 0UL);
+            Set(res, "mhVoiceData", 0UL);
+            MetaValue len = res["mLengthOverride"];
+            if (len != null) len.AsFloat = 0f;
+            MetaValue name = res["mResName"];
+            if (name != null) name.Bits = HashDatabase.Crc64("line_" + newId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            MetaValue loc = res["mResolvedLocalData"];
+            if (loc != null)
+            {
+                MetaValue pre = loc["mPrefix"];
+                if (pre != null) pre.Text = speaker ?? "";
+                MetaValue tx = loc["mText"];
+                if (tx != null) tx.Text = text ?? "";
+            }
+            MetaValue local = res["mLocalData"];
+            if (local != null && local.Items != null) local.Items.Clear(); // resolved data carries the text
+
+            map.Keys.Add(MetaValue.NewInt("uint32", newId));
+            map.Items.Add(res);
+            Index();
+            Dirty = true;
+            return newId;
+        }
+
+        /// <summary>Every line id in this file (map keys, not aliases), ascending.</summary>
+        public List<uint> AllIds()
+        {
+            List<uint> ids = new List<uint>();
+            MetaValue m = Map;
+            if (m == null || m.Kind != MetaKind.Map) return ids;
+            for (int i = 0; i < m.Keys.Count; i++) ids.Add((uint)m.Keys[i].Bits);
+            ids.Sort();
+            return ids;
+        }
+
+        /// <summary>Removes a line by its map key. Returns false when the id is not a key of this file.</summary>
+        public bool RemoveLine(uint id)
+        {
+            MetaValue m = Map;
+            if (m == null || m.Kind != MetaKind.Map) return false;
+            for (int i = 0; i < m.Keys.Count; i++)
+            {
+                if ((uint)m.Keys[i].Bits != id) continue;
+                m.Keys.RemoveAt(i);
+                m.Items.RemoveAt(i);
+                Index();
+                Dirty = true;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>Length override in seconds (0 = use the voice length), or 0 when the field is missing.</summary>
+        public float LengthOverride(uint id)
+        {
+            MetaValue r = Line(id);
+            MetaValue l = r != null ? r["mLengthOverride"] : null;
+            return l != null ? l.AsFloat : 0f;
+        }
+
+        public bool SetLengthOverride(uint id, float seconds)
+        {
+            MetaValue r = Line(id);
+            MetaValue l = r != null ? r["mLengthOverride"] : null;
+            if (l == null) return false;
+            if (l.AsFloat == seconds) return true;
+            l.AsFloat = seconds;
+            Dirty = true;
+            return true;
+        }
+
+        /// <summary>The line's resource name hash (mResName), or 0.</summary>
+        public ulong ResName(uint id)
+        {
+            MetaValue r = Line(id);
+            MetaValue n = r != null ? r["mResName"] : null;
+            return n != null ? n.Bits : 0UL;
+        }
+
+        /// <summary>The line's alias id (mIDAlias), or 0.</summary>
+        public uint Alias(uint id)
+        {
+            MetaValue r = Line(id);
+            MetaValue a = r != null ? r["mIDAlias"] : null;
+            return a != null ? (uint)a.Bits : 0u;
+        }
+
+        static void Set(MetaValue res, string field, uint v)
+        {
+            MetaValue f = res[field];
+            if (f != null) f.Bits = v;
+        }
+
+        static void Set(MetaValue res, string field, ulong v)
+        {
+            MetaValue f = res[field];
+            if (f != null) f.Bits = v;
+        }
+
         public void Save()
         {
             File.Save(File.SourcePath);

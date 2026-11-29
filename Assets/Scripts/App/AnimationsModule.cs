@@ -34,7 +34,7 @@ namespace TFM.App
 
         AnmTrack _selTrack;
         AnmSample _selSample;
-        Vector2 _tlScroll, _inspScroll, _infoScroll, _trackScroll;
+        Vector2 _tlScroll, _inspScroll, _infoScroll, _trackScroll, _trackKeyScroll;
         float _pxPerSec = 120f;
         bool _snap = true;
 
@@ -58,7 +58,7 @@ namespace TFM.App
         string _lsAudio = "", _lsTemplate = "", _lsOut = "";
         // Defaults live in one place so the Reset button and the initial values cannot drift apart.
         const float DefSensitivity = 0f;
-        const float DefMinPause = 0.12f;
+        const float DefMinPause = 0.3f;
         const float DefMinKeyMs = 103f;  // the shipped lines change viseme about every 100 ms
         const int DefSmooth = 2;
         const float DefOpenScale = 1f;   // multiplies how far the mouth opens
@@ -68,8 +68,8 @@ namespace TFM.App
         float _lsMinKeyMs = DefMinKeyMs;
         int _lsSmooth = DefSmooth;
         float _lsOpenScale = DefOpenScale;
-        const bool DefAlignPeak = true;  // start each key one fade-in early so the mouth is fully open on the slot start
-        bool _lsAlignPeak = DefAlignPeak;
+        const float DefOffsetMs = -100f; // shifts the whole key timeline; tuned by ear
+        float _lsOffsetMs = DefOffsetMs;
 
         // 0 = built-in rules, 1 = shipped pre-calibration, 2 = calibration trained here
         int _lsModelMode;
@@ -105,9 +105,8 @@ namespace TFM.App
             public string OutFolder;
             public string Template;
             public bool Overwrite;
-            public float Sensitivity, MinPause, MinKeyMs, OpenScale;
+            public float Sensitivity, MinPause, MinKeyMs, OpenScale, OffsetMs;
             public int Smoothing;
-            public bool AlignPeak;
             public VisemeModel Model;
             public int Index, Ok, Failed, Skipped;
             public bool Waiting;
@@ -190,6 +189,7 @@ namespace TFM.App
 
         void MarkDirty(string msg)
         {
+            if (_viewOnly) return;
             _dirty = true;
             if (msg != null) SetStatus(msg + " Save to write the file.", false);
         }
@@ -276,6 +276,12 @@ namespace TFM.App
         PoseSummary _poseSummary;
         MetaValue _poseSummaryNode;
 
+        /// <summary>Set after Decompress pose: the bones are shown as plain tracks for inspection only. The game ignores loose Transform tracks and a re-encoded pose broke the character in game, so such a document can never be saved.</summary>
+        bool _viewOnly;
+
+        /// <summary>True when nothing in the document may be edited: a compressed pose, or the read-only bone view.</summary>
+        bool ReadOnly { get { return _viewOnly || IsCompressed; } }
+
         AnmTrack PoseTrack()
         {
             if (_doc == null) return null;
@@ -330,11 +336,12 @@ namespace TFM.App
                 SetStatus("Could not decode the pose: " + (s != null ? s.Error : "no data"), true);
                 return;
             }
-            _confirm.Open("Decompress pose",
-                "Replace the quantized pose with " + s.BoneTracks + " Transform track(s) holding "
-                + s.Keys + " keyframe(s), one per animated bone? The compressed payload is removed from the"
-                + " animation; the file on disk is untouched until you save.",
-                new[] { "Decompress", "Cancel" }, c => { if (c == 0) DecompressPose(); });
+            _confirm.Open("View bone tracks (read-only)",
+                "Show the quantized pose as " + s.BoneTracks + " Transform track(s) holding "
+                + s.Keys + " keyframe(s), one per animated bone? This is a read-only view for inspection: the game"
+                + " ignores loose Transform tracks for the skeleton, so the view cannot be edited or saved. The file on"
+                + " disk is never touched; use Reload to get the real animation back.",
+                new[] { "View", "Cancel" }, c => { if (c == 0) DecompressPose(); });
         }
 
         void DecompressPose()
@@ -351,7 +358,9 @@ namespace TFM.App
                 GuiUtil.ResetBuffers();
                 _phonFor = null;
                 _tab = Tab.Tracks;
-                MarkDirty("Decompressed the pose into " + made.Count + " Transform track(s).");
+                _viewOnly = true;
+                _dirty = false;
+                SetStatus("Showing the pose as " + made.Count + " Transform track(s). Read-only view: it cannot be edited or saved. Use Reload to get the real file back.", false);
             }
             catch (Exception e)
             {
@@ -363,6 +372,71 @@ namespace TFM.App
         {
             _poseSummary = null;
             _poseSummaryNode = null;
+            _poseKey = -1;
+        }
+
+        int _poseKey = -1;
+        string _poseFilter = "";
+        Vector2 _poseScroll;
+
+        /// <summary>
+        /// In-place editing of the one thing that works in game: absolute rotation keys of a compressed
+        /// pose, re-quantized into the lane they were read from, so the payload keeps its exact size. Delta
+        /// keys, vectors and key timing are not editable. Delta keys still play on top of the new anchors,
+        /// so a large edit can twitch before it settles.
+        /// </summary>
+        void DrawPoseKeyEditor(AnmTrack track, PoseSummary summary)
+        {
+            CompressedPose pose = summary.Pose;
+            GuiUtil.Space(8);
+            GUILayout.Label("Edit absolute rotation keys (in place)", GuiUtil.SubHeader);
+            GUILayout.Label("Only absolute rotation keys are listed: they can be changed without altering the pose size, which"
+                + " is the one edit verified in game. Delta keys, positions and key times cannot be edited, and the delta"
+                + " keys still play on top of an edited key, so big changes may twitch before they settle.", GuiUtil.Wrap);
+
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Bone filter", GuiUtil.W(80));
+            _poseFilter = GUILayout.TextField(_poseFilter ?? "", GuiUtil.MinW(140));
+            GUILayout.EndHorizontal();
+            string filter = (_poseFilter ?? "").Trim().ToLowerInvariant();
+
+            _poseScroll = GUILayout.BeginScrollView(_poseScroll, GUI.skin.box, GUILayout.Height(Mathf.Max(120f, _area.height * 0.3f)));
+            int shown = 0, matching = 0;
+            for (int i = 0; i < pose.Samples.Count; i++)
+            {
+                CompressedPose.PoseSample s = pose.Samples[i];
+                if (!s.IsRotation || s.IsDelta) continue;
+                string bone = s.Bone < pose.BoneHashes.Count ? Lookup(pose.BoneHashes[s.Bone]) : null;
+                if (bone == null) bone = "bone " + s.Bone;
+                if (filter.Length > 0 && bone.ToLowerInvariant().IndexOf(filter, StringComparison.Ordinal) < 0) continue;
+                matching++;
+                if (shown >= 400) continue;
+                shown++;
+                bool sel = i == _poseKey;
+                string row = bone + "   t=" + GuiUtil.Fmt(pose.Seconds(s.Time)) + " s";
+                if (GUILayout.Toggle(sel, row, sel ? ClipRows.Selected : ClipRows.Row) && !sel)
+                {
+                    _poseKey = i;
+                    GuiUtil.ResetBuffers();
+                }
+            }
+            if (matching > shown) GUILayout.Label("... " + (matching - shown) + " more: narrow the bone filter to reach them.", GuiUtil.Note);
+            if (matching == 0) GUILayout.Label("No absolute rotation keys match.", GuiUtil.Note);
+            GUILayout.EndScrollView();
+
+            if (_poseKey < 0 || _poseKey >= pose.Samples.Count) return;
+            CompressedPose.PoseSample key = pose.Samples[_poseKey];
+            if (!key.IsRotation || key.IsDelta) return;
+
+            Quat rot = CompressedPose.Rotation(key);
+            GUILayout.Label("Selected key: bone " + key.Bone + ", t=" + GuiUtil.Fmt(pose.Seconds(key.Time)) + " s", GuiUtil.Note);
+            if (GuiUtil.RotationField("Quaternion", "anm.pose.rot." + _poseKey, ref rot, 120))
+            {
+                bool exact = pose.SetAbsoluteRotation(_poseKey, rot);
+                if (_doc.ReplacePosePayload(track, pose.ToBytes()))
+                    MarkDirty(exact ? "Pose key changed." : "Pose key changed (clamped to the range the format can store).");
+                else SetStatus("The pose payload could not be updated.", true);
+            }
         }
 
         // ================================================================ GUI
@@ -408,9 +482,9 @@ namespace TFM.App
             GUILayout.BeginHorizontal();
             if (GUILayout.Button("Open .anm...", GuiUtil.W(110))) BrowseOpen();
             if (GUILayout.Button("Reload", GuiUtil.W(70))) Reload();
-            GUI.enabled = _doc != null && _dirty;
+            GUI.enabled = _doc != null && _dirty && !_viewOnly;
             if (GUILayout.Button("Save", GuiUtil.W(70))) Save();
-            GUI.enabled = _doc != null;
+            GUI.enabled = _doc != null && !_viewOnly;
             if (GUILayout.Button("Save as...", GuiUtil.W(80))) SaveAs();
             GUI.enabled = true;
             _path = GUILayout.TextField(_path ?? "", GuiUtil.MinW(180));
@@ -444,16 +518,23 @@ namespace TFM.App
                     GUILayout.Label(pose.Pose.Header.BoneCount + " bones, " + pose.Pose.Samples.Count
                         + " quantized samples over " + pose.DistinctTimes + " time(s)", GuiUtil.Note);
                     GUILayout.FlexibleSpace();
-                    if (GUILayout.Button("Decompress pose...", GuiUtil.W(170))) ConfirmDecompress();
+                    if (GUILayout.Button("View bones (read-only)...", GuiUtil.W(200))) ConfirmDecompress();
                 }
                 else
                 {
                     GUILayout.Label("cannot decode the pose: " + (pose != null ? pose.Error : "no data"), GuiUtil.Note);
                 }
                 GUILayout.EndHorizontal();
-                GUILayout.Label("The skeleton pose is stored as quantized data. Decompressing turns it into one plain"
-                    + " Transform track per bone, after which the bones can be edited, retimed and played like any"
-                    + " other animation. This replaces the compressed payload in the document.", GuiUtil.Wrap);
+                GUILayout.Label("The skeleton pose is stored as quantized data and is read-only here. The game drives the"
+                    + " skeleton only through this compressed pose, so bone keys cannot be edited or saved. View bones shows"
+                    + " one plain Transform track per bone for inspection only. Lipsync, props and other tracks in"
+                    + " uncompressed animations stay fully editable.", GuiUtil.Wrap);
+            }
+            else if (_viewOnly)
+            {
+                GUI.color = new Color(1f, 0.55f, 0.45f);
+                GUILayout.Label("READ-ONLY VIEW of a decompressed pose. Editing and saving are disabled; Reload restores the real file.", GuiUtil.Wrap);
+                GUI.color = Color.white;
             }
         }
 
@@ -514,16 +595,18 @@ namespace TFM.App
                 _doc = doc;
                 _path = path;
                 _dirty = false;
+                _viewOnly = false;
+                _poseKey = -1;
                 _selTrack = doc.Tracks.Count > 0 ? doc.Tracks[0] : null;
                 _selSample = _selTrack != null && _selTrack.Samples.Count > 0 ? _selTrack.Samples[0] : null;
-                _tlScroll = _inspScroll = _infoScroll = _trackScroll = Vector2.zero;
+                _tlScroll = _inspScroll = _infoScroll = _trackScroll = _trackKeyScroll = Vector2.zero;
                 _newKeyTime = _selTrack != null && _selTrack.Samples.Count > 0 ? _selTrack.Samples[0].Time : 0f;
                 _tree.Clear();
                 GuiUtil.ResetBuffers();
                 _phonFor = null;
 
                 string msg = "Loaded " + Path.GetFileName(path) + " - " + doc.Tracks.Count + " value(s)";
-                if (IsCompressed) msg += ". Its pose is compressed: use Decompress pose to edit the bones";
+                if (IsCompressed) msg += ". Its pose is compressed: use View bones to inspect them (read-only)";
                 SetStatus(msg + ".", !doc.File.FullyDecoded);
             }
             catch (MetaParseException e) { SetStatus("Could not read " + Path.GetFileName(path) + ": " + e.Message, true); }
@@ -563,6 +646,11 @@ namespace TFM.App
 
         bool SaveTo(string path)
         {
+            if (_viewOnly)
+            {
+                SetStatus("This is a read-only view of a decompressed pose and cannot be saved. Use Reload to get the real file back.", true);
+                return false;
+            }
             try
             {
                 _doc.Save(path);
@@ -675,8 +763,8 @@ namespace TFM.App
                     {
                         _selTrack = t;
                         _selSample = s;
-                        _dragTrack = t;
-                        _dragSample = s;
+                        _dragTrack = ReadOnly ? null : t;
+                        _dragSample = ReadOnly ? null : s;
                         _dragMouseX0 = e.mousePosition.x;
                         _dragTime0 = s.Time;
                         GuiUtil.ResetBuffers();
@@ -710,7 +798,12 @@ namespace TFM.App
             GuiUtil.Space(4);
             _inspScroll = GUILayout.BeginScrollView(_inspScroll, GUI.skin.box, GUILayout.ExpandHeight(true));
             if (_selTrack == null) GUILayout.Label("Select a track row or a keyframe.", GuiUtil.Note);
-            else if (_selSample != null) DrawSampleEditor(_selTrack, _selSample);
+            else if (_selSample != null)
+            {
+                GUI.enabled = !ReadOnly;
+                DrawSampleEditor(_selTrack, _selSample);
+                GUI.enabled = true;
+            }
             else DrawTrackSummary(_selTrack);
             GUILayout.EndScrollView();
         }
@@ -884,7 +977,17 @@ namespace TFM.App
         }
 
         // ================================================================ tracks tab
+        Vector2 _tracksTabScroll;
+
+        /// <summary>The tab's content is taller than the window once a pose is selected, so it scrolls as a whole.</summary>
         void DrawTracksTab()
+        {
+            _tracksTabScroll = GUILayout.BeginScrollView(_tracksTabScroll);
+            DrawTracksTabBody();
+            GUILayout.EndScrollView();
+        }
+
+        void DrawTracksTabBody()
         {
             GUILayout.Label("Values (" + _doc.Tracks.Count + ")", GuiUtil.SubHeader);
             _trackScroll = GUILayout.BeginScrollView(_trackScroll, GUI.skin.box, GUILayout.Height(Mathf.Max(120f, _area.height * 0.45f)));
@@ -911,7 +1014,7 @@ namespace TFM.App
             GUILayout.Label("Selected: " + TrackLabel(_selTrack) + "   (" + _selTrack.Type + ")", GuiUtil.Wrap);
 
             GUILayout.BeginHorizontal();
-            GUI.enabled = !IsCompressed;
+            GUI.enabled = !ReadOnly;
             if (GUILayout.Button("Duplicate as bone...", GuiUtil.W(150))) PickBone(_selTrack);
             if (GUILayout.Button("Rename...", GuiUtil.W(90))) RenameTrack(_selTrack);
             if (GUILayout.Button("Delete value", GuiUtil.W(100)))
@@ -952,14 +1055,16 @@ namespace TFM.App
                     + summary.Keys + " keyframe(s) across " + summary.BoneTracks + " bone track(s) once decompressed.",
                     GuiUtil.Note);
                 GUI.color = new Color(1f, 0.85f, 0.6f);
-                GUILayout.Label("The keyframes below cannot be edited while the pose stays compressed: decompress it to"
-                    + " get one Transform track per bone.", GuiUtil.Wrap);
+                GUILayout.Label("The pose is stored compressed. View bones shows one plain Transform track per bone for"
+                    + " inspection only; that view cannot be edited or saved. Absolute rotation keys can be edited in"
+                    + " place below.", GuiUtil.Wrap);
                 GUI.color = Color.white;
-                if (GUILayout.Button("Decompress pose...", GuiUtil.W(170))) ConfirmDecompress();
+                if (GUILayout.Button("View bones (read-only)...", GuiUtil.W(200))) ConfirmDecompress();
+                DrawPoseKeyEditor(_selTrack, summary);
                 return;
             }
 
-            GUI.enabled = !IsCompressed && _selTrack.Samples.Count > 0;
+            GUI.enabled = !ReadOnly && _selTrack.Samples.Count > 0;
             GUILayout.BeginHorizontal();
             _newKeyTime = _newKeyTime < 0f ? 0f : _newKeyTime;
             if (GuiUtil.LabeledFloat("New keyframe at (s)", "anm.newkey", ref _newKeyTime, 140))
@@ -974,7 +1079,9 @@ namespace TFM.App
             GUILayout.EndHorizontal();
             GUI.enabled = true;
 
-            _trackScroll = GUILayout.BeginScrollView(_trackScroll, GUI.skin.box);
+            // Its own scroll vector: sharing one with the value list above made each view clamp the
+            // other's position to its own content height, so a long value list snapped back to the top.
+            _trackKeyScroll = GUILayout.BeginScrollView(_trackKeyScroll, GUI.skin.box, GUILayout.ExpandHeight(true));
             if (_selTrack.Samples.Count == 0) GUILayout.Label("No keyframes.", GuiUtil.Note);
             for (int i = 0; i < _selTrack.Samples.Count; i++)
             {
@@ -1309,7 +1416,13 @@ namespace TFM.App
             GUILayout.FlexibleSpace();
             GUILayout.EndHorizontal();
 
-            _lsAlignPeak = GUILayout.Toggle(_lsAlignPeak, " Open the mouth earlier (start each key one fade-in early, so it is fully open when the sound starts)");
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Audio/lip offset", GuiUtil.W(100));
+            _lsOffsetMs = Mathf.Round(GUILayout.HorizontalSlider(_lsOffsetMs, -150f, 150f, GuiUtil.W(150)) / 5f) * 5f;
+            GUILayout.Label((_lsOffsetMs > 0f ? "+" : "") + Mathf.RoundToInt(_lsOffsetMs) + " ms", GuiUtil.W(60));
+            GUILayout.Label("negative opens the mouth earlier", GuiUtil.Note);
+            GUILayout.FlexibleSpace();
+            GUILayout.EndHorizontal();
 
             GUILayout.Label("Shortest viseme and smoothing calm the mouth; openness scales how wide it opens. The shipped lines"
                 + " change viseme about every 100 ms, hold ~30 ms, fade out over ~130 ms and overlap the next key.", GuiUtil.Note);
@@ -1323,7 +1436,7 @@ namespace TFM.App
             _lsMinKeyMs = DefMinKeyMs;
             _lsSmooth = DefSmooth;
             _lsOpenScale = DefOpenScale;
-            _lsAlignPeak = DefAlignPeak;
+            _lsOffsetMs = DefOffsetMs;
             GuiUtil.ResetBuffers(); // drop the cached text so the pause field shows the default too
         }
 
@@ -1354,7 +1467,7 @@ namespace TFM.App
             {
                 if (audio == null) { SetStatus("Could not read audio: " + err, true); return; }
                 string genErr;
-                if (!GenerateLipsync(ActiveModel(), template, audio, outPath, _lsSensitivity, _lsMinPause, _lsMinKeyMs, _lsSmooth, _lsOpenScale, _lsAlignPeak, out genErr))
+                if (!GenerateLipsync(ActiveModel(), template, audio, outPath, _lsSensitivity, _lsMinPause, _lsMinKeyMs, _lsSmooth, _lsOpenScale, _lsOffsetMs, out genErr))
                 {
                     SetStatus("Generation failed: " + genErr, true);
                     return;
@@ -1389,7 +1502,7 @@ namespace TFM.App
             j.MinKeyMs = _lsMinKeyMs;
             j.Smoothing = _lsSmooth;
             j.OpenScale = _lsOpenScale;
-            j.AlignPeak = _lsAlignPeak;
+            j.OffsetMs = _lsOffsetMs;
             j.Model = ActiveModel();
             _job = j;
             _jobSummary = "";
@@ -1422,7 +1535,7 @@ namespace TFM.App
                 j.Waiting = false;
                 if (audio == null) { j.Failed++; j.LastError = Path.GetFileName(input) + ": " + err; return; }
                 string genErr;
-                if (!GenerateLipsync(j.Model, j.Template, audio, outPath, j.Sensitivity, j.MinPause, j.MinKeyMs, j.Smoothing, j.OpenScale, j.AlignPeak, out genErr))
+                if (!GenerateLipsync(j.Model, j.Template, audio, outPath, j.Sensitivity, j.MinPause, j.MinKeyMs, j.Smoothing, j.OpenScale, j.OffsetMs, out genErr))
                 {
                     j.Failed++;
                     j.LastError = Path.GetFileName(input) + ": " + genErr;
@@ -1434,7 +1547,7 @@ namespace TFM.App
         }
 
         /// <summary>Builds one lipsync file from audio, using the template's file layout.</summary>
-        static bool GenerateLipsync(VisemeModel model, string templatePath, AudioData audio, string outPath, float sensitivity, float minPause, float minKeyMs, int smoothing, float openScale, bool alignPeak, out string error)
+        static bool GenerateLipsync(VisemeModel model, string templatePath, AudioData audio, string outPath, float sensitivity, float minPause, float minKeyMs, int smoothing, float openScale, float offsetMs, out string error)
         {
             error = null;
             try
@@ -1442,7 +1555,7 @@ namespace TFM.App
                 AnmDocument tmpl = AnmDocument.Load(templatePath);
                 AnmTrack track = tmpl.FirstPhonemeTrack();
                 if (track == null) { error = "the template has no phoneme track"; return false; }
-                List<LipKey> keys = SpeechAnalyzer.Analyze(audio, sensitivity, minPause, model, minKeyMs, smoothing, openScale, alignPeak);
+                List<LipKey> keys = SpeechAnalyzer.Analyze(audio, sensitivity, minPause, model, minKeyMs, smoothing, openScale, offsetMs / 1000f);
                 if (keys.Count == 0) { error = "no speech found in the audio"; return false; }
                 if (!tmpl.ReplacePhonemeKeys(track, keys, audio.Duration)) { error = "could not write the keyframes"; return false; }
                 string dir = Path.GetDirectoryName(outPath);
@@ -1565,6 +1678,7 @@ namespace TFM.App
             GUILayout.Label("Version: " + _doc.Version + "   |   " + _doc.File.Types.Count + " class type(s) in the header", GuiUtil.Note);
 
             float len = _doc.Length;
+            GUI.enabled = !ReadOnly;
             GUILayout.BeginHorizontal();
             if (GuiUtil.LabeledFloat("Length (s)", "anm.len", ref len, 90)) { _doc.SetLength(len); MarkDirty("Length changed."); }
             if (GUILayout.Button("Use last keyframe", GuiUtil.W(130)))
@@ -1576,10 +1690,11 @@ namespace TFM.App
                 GuiUtil.ResetBuffers();
             }
             GUILayout.EndHorizontal();
+            GUI.enabled = true;
 
             GuiUtil.Space(8);
             GUILayout.Label("All fields", GuiUtil.SubHeader);
-            _tree.ReadOnly = IsCompressed;
+            _tree.ReadOnly = ReadOnly;
             if (_tree.Draw("Animation", _doc.Root, 0)) MarkDirty("Field changed.");
             GUILayout.EndScrollView();
         }

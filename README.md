@@ -18,7 +18,7 @@ Made in Unity 6000.6.8f1 to take full advantage of all of the official AI-integr
 
 **Dialogues**: conversation nodes, reading and editing (TWDTTDS only).
 
-**Animations**: reading and editing uncompressed types, turning compressed animations into uncompressed, lipsync generation (TWDTTDS only).
+**Animations**: reading and editing uncompressed types, turning compressed animations into uncompressed (read-only, no saving), lipsync generation (TWDTTDS only).
 
 It was entirely vide-coded using Claude Opus model.
  
