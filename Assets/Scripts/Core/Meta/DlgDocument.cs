@@ -467,6 +467,123 @@ namespace TFM.Core.Meta
         }
 
         /// <summary>
+        /// The child type a set accepts when adding a branch, or null for sets that hold a single
+        /// pre/post branch (adding a second one makes no sense there). Existing children decide;
+        /// an empty set falls back to its field name.
+        /// </summary>
+        public static string CanAddChild(ChildSetInfo set)
+        {
+            if (set == null) return null;
+            for (int i = 0; i < set.Children.Count; i++)
+            {
+                string t = set.Children[i].Type;
+                if (t == "DlgChoice" || t == "DlgConditionalCase" || t == "DlgNodeSequence::Element"
+                    || t == "DlgNodeParallel::PElement")
+                    return t;
+            }
+            switch (set.FieldName)
+            {
+                case "mChoices": return "DlgChoice";
+                case "mCases": return "DlgConditionalCase";
+                case "mElements": return "DlgNodeSequence::Element";
+                case "mPElements": return "DlgNodeParallel::PElement";
+                default: return null;
+            }
+        }
+
+        /// <summary>
+        /// Adds an empty branch to <paramref name="set"/>: a copy of an existing child of the same type
+        /// (so its property layout matches), with a fresh id and no first node yet. The caller sets the
+        /// choice text. Returns null with a reason when the set cannot take another branch.
+        /// </summary>
+        public MetaValue AddBranch(MetaValue owner, ChildSetInfo set, out string why)
+        {
+            why = null;
+            string type = CanAddChild(set);
+            if (type == null) { why = "this list holds a single branch and cannot take another"; return null; }
+            if (owner == null || set == null || set.Set == null) { why = "no child list to add to"; return null; }
+
+            MetaValue tpl = null;
+            for (int i = 0; i < Nodes.Count && tpl == null; i++)
+                foreach (ChildSetInfo s in ChildSets(Nodes[i]))
+                {
+                    foreach (MetaValue c in s.Children)
+                        if (c.Type == type) { tpl = c; break; }
+                    if (tpl != null) break;
+                }
+
+            MetaValue child = tpl != null ? tpl.Clone() : File.CreateDefault(type);
+            if (child == null) { why = "no template or layout for " + type; return null; }
+            SetId(child, NewId());
+            SetLinkId(ChildLink(child), NoneId);
+
+            List<MetaValue> items = set.Set["#items"] != null ? set.Set["#items"].Items : null;
+            if (items == null) { why = "the child list has no items array"; return null; }
+            items.Add(child);
+            Reindex();
+            return child;
+        }
+
+        /// <summary>
+        /// Copies a branch into its own list, right after the original, so the copy stays under the
+        /// same parent. The copy gets a fresh id and starts empty (no first node); a choice's text is
+        /// shared with the original unless <paramref name="remapText"/> returns a new line id.
+        /// Returns the copy, or null with a reason.
+        /// </summary>
+        public MetaValue DuplicateBranch(ChildSetInfo set, MetaValue child, out string why, Func<uint, uint> remapText)
+        {
+            why = null;
+            if (set == null || child == null) { why = "no branch selected"; return null; }
+            List<MetaValue> items = set.Set != null && set.Set["#items"] != null ? set.Set["#items"].Items : null;
+            if (items == null) { why = "the branch list has no items array"; return null; }
+            int at = items.IndexOf(child);
+            if (at < 0) { why = "that branch is not in this list"; return null; }
+
+            MetaValue copy = child.Clone();
+            SetId(copy, NewId());
+            SetLinkId(ChildLink(copy), NoneId);
+            uint tid = ChoiceTextId(copy);
+            if (tid != 0 && remapText != null)
+            {
+                uint nt = remapText(tid);
+                if (nt != 0) SetChoiceText(copy, nt);
+            }
+            items.Insert(at + 1, copy);
+            Reindex();
+            return copy;
+        }
+
+        /// <summary>Removes a branch from its list. The nodes it led to stay in the file, unlinked.</summary>
+        public void RemoveBranch(ChildSetInfo set, MetaValue child)
+        {
+            if (set == null || child == null) return;
+            ulong first = LinkId(ChildLink(child));
+            MetaValue fn = NodeById(first);
+            if (fn != null && LinkId(PrevLink(fn)) == Id(child)) SetLinkId(PrevLink(fn), NoneId);
+            set.Children.Remove(child);
+            Reindex();
+        }
+
+        /// <summary>Sets the landb line a choice's button shows.</summary>
+        public static bool SetChoiceText(MetaValue child, uint id)
+        {
+            MetaValue ps = ObjectProps(child, 1);
+            if (ps == null) return false;
+            MetaValue proxy = MetaProps.Get(ps, ChoiceTextKey);
+            if (proxy == null)
+            {
+                proxy = new MetaValue("LanguageResProxy", MetaKind.Struct);
+                proxy.Fields.Add(new MetaField("mID", MetaValue.NewInt("uint32", id)));
+                MetaProps.Set(ps, HashDatabase.Crc64(ChoiceTextKey), "LanguageResProxy", proxy);
+                return true;
+            }
+            MetaValue mid = proxy["mID"];
+            if (mid == null) return false;
+            mid.Bits = id;
+            return true;
+        }
+
+        /// <summary>
         /// Removes a node from its chain and from the file. Nodes with branches are refused (their
         /// chains would be orphaned). Returns null on success, else the reason.
         /// </summary>
@@ -494,10 +611,17 @@ namespace TFM.Core.Meta
         /// </summary>
         public MetaValue DuplicateAfter(MetaValue node, out string why)
         {
+            return DuplicateAfter(node, out why, null);
+        }
+
+        /// <summary>
+        /// Copies a node and inserts the copy right after it in the chain. Branch children are copied
+        /// too, with fresh ids and no first node, so the copy's choices start empty; a choice's text is
+        /// shared with the original unless <paramref name="remapText"/> returns a new line id for it.
+        /// </summary>
+        public MetaValue DuplicateAfter(MetaValue node, out string why, Func<uint, uint> remapText)
+        {
             why = null;
-            List<ChildSetInfo> sets = ChildSets(node);
-            for (int i = 0; i < sets.Count; i++)
-                if (sets[i].Children.Count > 0) { why = "Nodes with branches cannot be duplicated yet."; return null; }
             MetaValue copy = node.Clone();
             ulong oldId = Id(node);
             // Fresh ids for the node and its own objects; links keep pointing where they did.
@@ -506,6 +630,23 @@ namespace TFM.Core.Meta
             MetaValue lines = copy["#lines"];
             if (lines != null)
                 lines.Walk(v => { if (v.Type == "DlgObjIDOwner" && v["mDlgObjID"] != null && v["mDlgObjID"]["mID"].Bits != NoneId) v["mDlgObjID"]["mID"].Bits = NewId(); });
+
+            foreach (ChildSetInfo set in ChildSets(copy))
+            {
+                for (int i = 0; i < set.Children.Count; i++)
+                {
+                    MetaValue c = set.Children[i];
+                    SetId(c, NewId());
+                    SetLinkId(ChildLink(c), NoneId);
+                    uint tid = ChoiceTextId(c);
+                    if (tid != 0 && remapText != null)
+                    {
+                        uint nt = remapText(tid);
+                        if (nt != 0) SetChoiceText(c, nt);
+                    }
+                }
+            }
+
             ulong next = LinkId(NextLink(node));
             SetLinkId(PrevLink(copy), oldId);
             SetLinkId(NextLink(copy), next);

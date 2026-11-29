@@ -42,6 +42,12 @@ namespace TFM.App
 
         public bool FollowJumps;
         public bool ShowJumpArrows = true;
+        /// <summary>Draw the arrows after the boxes (and the selected box again on top of them).</summary>
+        public bool ArrowsOnTop;
+        /// <summary>Waiting for the user to click the node a link should point at; the source turns light blue.</summary>
+        public bool LinkMode;
+        /// <summary>Called with the clicked object while <see cref="LinkMode"/> is on.</summary>
+        public Action<MetaValue> OnLinkPick;
 
         readonly List<Box> _roots = new List<Box>();
         readonly List<Box> _all = new List<Box>();
@@ -58,6 +64,13 @@ namespace TFM.App
         bool _fitPending = true;
         MetaValue _focusPending;
 
+        // View-only nudges: dragging a box moves just that box, and the arrows follow because they are
+        // rebuilt from the box coordinates every repaint. Nothing here is written to the file.
+        readonly Dictionary<MetaValue, Vector2> _offsets = new Dictionary<MetaValue, Vector2>();
+        Box _pressBox;
+        Vector2 _pressPos, _dragLast;
+        bool _dragMoved;
+
         const float NodeW = 270f, NodeH = 78f, BranchW = 220f, BranchH = 54f, FolderH = 40f;
         const float HGap = 26f, VGap = 34f;
 
@@ -73,6 +86,17 @@ namespace TFM.App
             _dirty = true;
             _fitPending = true;
             _selected = null;
+            LinkMode = false;
+            _offsets.Clear();
+            _pressBox = null;
+        }
+
+        /// <summary>Drops every drag offset and refits, putting the layout back as computed.</summary>
+        public void ResetPositions()
+        {
+            _offsets.Clear();
+            _dirty = true;
+            _fitPending = true;
         }
 
         /// <summary>Rebuild the layout on the next draw (after structural edits or option changes).</summary>
@@ -183,6 +207,15 @@ namespace TFM.App
                 Measure(_roots[r]);
                 Place(_roots[r], x, 0f);
                 x += _roots[r].SubW + HGap * 3f;
+            }
+
+            // Re-apply the user's view-only nudges on top of the computed layout.
+            for (int i = 0; i < _all.Count; i++)
+            {
+                Box b = _all[i];
+                if (b.Obj == null) continue;
+                Vector2 off;
+                if (_offsets.TryGetValue(b.Obj, out off)) { b.X += off.x; b.Y += off.y; }
             }
         }
 
@@ -429,91 +462,174 @@ namespace TFM.App
             Styles(_zoom * GuiUtil.Scale);
 
             Event e = Event.current;
+            bool text = _zoom * GuiUtil.Scale >= 0.4f;
+
             if (e.type == EventType.Repaint)
             {
-                Color link = new Color(0.62f, 0.66f, 0.74f, 0.9f);
-                float t = Mathf.Max(1f, 2f * _zoom);
-                // Tree edges: parent bottom -> mid gap -> across -> child top.
-                for (int i = 0; i < _all.Count; i++)
+                if (ArrowsOnTop)
                 {
-                    Box b = _all[i];
-                    if (b.Kids.Count == 0) continue;
-                    float midY = b.Y + b.H + VGap * 0.5f;
-                    float minX = float.MaxValue, maxX = float.MinValue;
-                    for (int k = 0; k < b.Kids.Count; k++)
-                    {
-                        float cx = b.Kids[k].X + b.Kids[k].W * 0.5f;
-                        minX = Mathf.Min(minX, cx); maxX = Mathf.Max(maxX, cx);
-                    }
-                    float px = b.X + b.W * 0.5f;
-                    minX = Mathf.Min(minX, px); maxX = Mathf.Max(maxX, px);
-                    if (maxX < view.xMin || minX > view.xMax || midY + VGap < view.yMin || b.Y > view.yMax) continue;
-                    LineV(px, b.Y + b.H, midY, link, t);
-                    if (b.Kids.Count > 1 || Mathf.Abs(minX - maxX) > 0.5f) LineH(minX, maxX, midY, link, t);
-                    for (int k = 0; k < b.Kids.Count; k++)
-                    {
-                        Box c = b.Kids[k];
-                        float cx = c.X + c.W * 0.5f;
-                        LineV(cx, midY, c.Y, link, t);
-                        ArrowDown(cx, c.Y, link);
-                    }
+                    PaintBoxes(text, view);
+                    DrawEdges(view);
+                    PaintSelected(text);
                 }
-                // Jump arrows: out of the jump's right side, along a lane, into the target's top.
-                if (ShowJumpArrows)
+                else
                 {
-                    Color jc = new Color(0.95f, 0.35f, 0.35f, 0.75f);
-                    for (int i = 0; i < _all.Count; i++)
-                    {
-                        Box b = _all[i];
-                        Box tb = b.JumpTarget;
-                        if (tb == null) continue;
-                        float sy = b.Y + b.H * 0.5f, sx = b.X + b.W;
-                        float tx = tb.X + tb.W * 0.5f, ty = tb.Y;
-                        float laneX = Mathf.Max(sx, tx + tb.W * 0.5f) + 14f + (i % 5) * 4f;
-                        float laneY = ty - VGap * 0.3f;
-                        float ymin = Mathf.Min(sy, laneY), ymax = Mathf.Max(sy, laneY);
-                        float xmin = Mathf.Min(sx, tx), xmax = laneX;
-                        if (xmax < view.xMin || xmin > view.xMax || ymax < view.yMin || ymin > view.yMax) continue;
-                        LineH(sx, laneX, sy, jc, t);
-                        LineV(laneX, sy, laneY, jc, t);
-                        LineH(tx, laneX, laneY, jc, t);
-                        LineV(tx, laneY, ty, jc, t);
-                        ArrowDown(tx, ty, jc);
-                    }
+                    DrawEdges(view);
+                    PaintBoxes(text, view);
                 }
             }
 
-            // Boxes
-            bool text = _zoom * GuiUtil.Scale >= 0.4f;
+            HandleInput(e, local);
+
+            GUI.EndGroup();
+
+            if (LinkMode)
+            {
+                Color old = GUI.color;
+                GUI.color = new Color(0.55f, 0.8f, 1f);
+                GUI.Label(new Rect(canvas.x + 10f, canvas.y + 8f, canvas.width - 20f, 24f),
+                    "Select Link: click the node that should follow. Escape cancels.", GuiUtil.Header);
+                GUI.color = old;
+            }
+
+            if (_all.Count == 0)
+                GUI.Label(new Rect(canvas.x + 10f, canvas.y + 10f, canvas.width - 20f, 40f), "This dialogue has no nodes.", GuiUtil.Note);
+        }
+
+        static bool InView(Box b, Rect view)
+        {
+            return !(b.X > view.xMax || b.X + b.W < view.xMin || b.Y > view.yMax || b.Y + b.H < view.yMin);
+        }
+
+        void PaintBoxes(bool text, Rect view)
+        {
             for (int i = 0; i < _all.Count; i++)
             {
                 Box b = _all[i];
-                if (b.X > view.xMax || b.X + b.W < view.xMin || b.Y > view.yMax || b.Y + b.H < view.yMin) continue;
-                Vector2 p = ToScreen(b.X, b.Y);
-                Rect r = new Rect(p.x, p.y, b.W * _zoom, b.H * _zoom);
-                bool sel = b.Obj != null && ReferenceEquals(b.Obj, _selected);
-                if (e.type == EventType.Repaint)
+                if (!InView(b, view)) continue;
+                PaintBox(b, text, b.Obj != null && ReferenceEquals(b.Obj, _selected));
+            }
+        }
+
+        /// <summary>Re-paints the selected box so it stays visible when the arrows are drawn on top.</summary>
+        void PaintSelected(bool text)
+        {
+            if (_selected == null) return;
+            Box b;
+            if (_byObj.TryGetValue(_selected, out b)) PaintBox(b, text, true);
+        }
+
+        void PaintBox(Box b, bool text, bool sel)
+        {
+            Vector2 p = ToScreen(b.X, b.Y);
+            Rect r = new Rect(p.x, p.y, b.W * _zoom, b.H * _zoom);
+            if (sel)
+                Fill(new Rect(r.x - 3f, r.y - 3f, r.width + 6f, r.height + 6f),
+                    LinkMode ? new Color(0.45f, 0.78f, 1f) : new Color(1f, 0.9f, 0.3f));
+            Fill(r, new Color(0.16f, 0.16f, 0.19f));
+            Fill(new Rect(r.x, r.y, r.width, Mathf.Max(2f, 18f * _zoom)), b.Color);
+            Fill(new Rect(r.x, r.y, Mathf.Max(2f, 4f * _zoom), r.height), b.Color);
+            if (!text) return;
+            float pad = 6f * _zoom;
+            float lh = 15f * _zoom * GuiUtil.Scale;
+            GUI.Label(new Rect(r.x + pad, r.y + 1f * _zoom, r.width - pad * 2f, Mathf.Max(lh, 18f * _zoom)), b.Title, _title);
+            float y = r.y + 20f * _zoom;
+            if (!string.IsNullOrEmpty(b.Cond))
+            {
+                GUI.Label(new Rect(r.x + pad, y, r.width - pad * 2f, lh), b.Cond, _cond);
+                y += 16f * _zoom;
+            }
+            GUI.Label(new Rect(r.x + pad, y, r.width - pad * 2f, r.yMax - y - 2f * _zoom), b.Body, _body);
+        }
+
+        /// <summary>Tree edges and jump arrows. Edges touching the selected box are drawn brighter and thicker.</summary>
+        void DrawEdges(Rect view)
+        {
+            Color link = new Color(0.62f, 0.66f, 0.74f, 0.9f);
+            Color hot = new Color(1f, 0.86f, 0.35f, 1f);
+            float t = Mathf.Max(1f, 2f * _zoom);
+            float th = t * 1.5f;
+
+            // Tree edges: parent bottom -> mid gap -> across -> child top.
+            for (int i = 0; i < _all.Count; i++)
+            {
+                Box b = _all[i];
+                if (b.Kids.Count == 0) continue;
+                bool parentSel = b.Obj != null && ReferenceEquals(b.Obj, _selected);
+                float midY = b.Y + b.H + VGap * 0.5f;
+                float minX = float.MaxValue, maxX = float.MinValue;
+                for (int k = 0; k < b.Kids.Count; k++)
                 {
-                    if (sel) Fill(new Rect(r.x - 3f, r.y - 3f, r.width + 6f, r.height + 6f), new Color(1f, 0.9f, 0.3f));
-                    Fill(r, new Color(0.16f, 0.16f, 0.19f));
-                    Fill(new Rect(r.x, r.y, r.width, Mathf.Max(2f, 18f * _zoom)), b.Color);
-                    Fill(new Rect(r.x, r.y, Mathf.Max(2f, 4f * _zoom), r.height), b.Color);
-                    if (text)
-                    {
-                        float pad = 6f * _zoom;
-                        float lh = 15f * _zoom * GuiUtil.Scale;
-                        GUI.Label(new Rect(r.x + pad, r.y + 1f * _zoom, r.width - pad * 2f, Mathf.Max(lh, 18f * _zoom)), b.Title, _title);
-                        float y = r.y + 20f * _zoom;
-                        if (!string.IsNullOrEmpty(b.Cond))
-                        {
-                            GUI.Label(new Rect(r.x + pad, y, r.width - pad * 2f, lh), b.Cond, _cond);
-                            y += 16f * _zoom;
-                        }
-                        GUI.Label(new Rect(r.x + pad, y, r.width - pad * 2f, r.yMax - y - 2f * _zoom), b.Body, _body);
-                    }
+                    float cx = b.Kids[k].X + b.Kids[k].W * 0.5f;
+                    minX = Mathf.Min(minX, cx); maxX = Mathf.Max(maxX, cx);
                 }
-                if (b.Obj != null && e.type == EventType.MouseDown && e.button == 0 && r.Contains(e.mousePosition))
+                float px = b.X + b.W * 0.5f;
+                minX = Mathf.Min(minX, px); maxX = Mathf.Max(maxX, px);
+                if (maxX < view.xMin || minX > view.xMax || midY + VGap < view.yMin || b.Y > view.yMax) continue;
+                LineV(px, b.Y + b.H, midY, parentSel ? hot : link, parentSel ? th : t);
+                if (b.Kids.Count > 1 || Mathf.Abs(minX - maxX) > 0.5f) LineH(minX, maxX, midY, link, t);
+                for (int k = 0; k < b.Kids.Count; k++)
                 {
+                    Box c = b.Kids[k];
+                    bool on = parentSel || (c.Obj != null && ReferenceEquals(c.Obj, _selected));
+                    float cx = c.X + c.W * 0.5f;
+                    if (on) LineH(px, cx, midY, hot, th);
+                    LineV(cx, midY, c.Y, on ? hot : link, on ? th : t);
+                    ArrowDown(cx, c.Y, on ? hot : link);
+                }
+            }
+
+            // Jump arrows: out of the jump's right side, along a lane, into the target's top.
+            if (ShowJumpArrows)
+            {
+                Color jc = new Color(0.95f, 0.35f, 0.35f, 0.75f);
+                Color jHot = new Color(1f, 0.62f, 0.55f, 1f);
+                for (int i = 0; i < _all.Count; i++)
+                {
+                    Box b = _all[i];
+                    Box tb = b.JumpTarget;
+                    if (tb == null) continue;
+                    bool on = (b.Obj != null && ReferenceEquals(b.Obj, _selected))
+                              || (tb.Obj != null && ReferenceEquals(tb.Obj, _selected));
+                    Color col = on ? jHot : jc;
+                    float tt = on ? th : t;
+                    float sy = b.Y + b.H * 0.5f, sx = b.X + b.W;
+                    float tx = tb.X + tb.W * 0.5f, ty = tb.Y;
+                    float laneX = Mathf.Max(sx, tx + tb.W * 0.5f) + 14f + (i % 5) * 4f;
+                    float laneY = ty - VGap * 0.3f;
+                    float ymin = Mathf.Min(sy, laneY), ymax = Mathf.Max(sy, laneY);
+                    float xmin = Mathf.Min(sx, tx), xmax = laneX;
+                    if (xmax < view.xMin || xmin > view.xMax || ymax < view.yMin || ymin > view.yMax) continue;
+                    LineH(sx, laneX, sy, col, tt);
+                    LineV(laneX, sy, laneY, col, tt);
+                    LineH(tx, laneX, laneY, col, tt);
+                    LineV(tx, laneY, ty, col, tt);
+                    ArrowDown(tx, ty, col);
+                }
+            }
+        }
+
+        /// <summary>Click to select or pick a link target, drag a box to nudge it, drag empty space to pan.</summary>
+        void HandleInput(Event e, Rect local)
+        {
+            if (e.type == EventType.MouseDown && e.button == 0)
+            {
+                for (int i = _all.Count - 1; i >= 0; i--)
+                {
+                    Box b = _all[i];
+                    if (b.Obj == null) continue;
+                    Vector2 p = ToScreen(b.X, b.Y);
+                    Rect r = new Rect(p.x, p.y, b.W * _zoom, b.H * _zoom);
+                    if (!r.Contains(e.mousePosition)) continue;
+
+                    if (LinkMode && OnLinkPick != null && !ReferenceEquals(b.Obj, _selected))
+                    {
+                        LinkMode = false;
+                        OnLinkPick(b.Obj);
+                        e.Use();
+                        return;
+                    }
+
                     _selected = b.Obj;
                     if (OnSelect != null) OnSelect(b.Obj);
                     if (e.clickCount == 2)
@@ -521,12 +637,40 @@ namespace TFM.App
                         if (b.JumpTarget != null) Focus(b.JumpTarget.Obj);
                         else if (OnActivate != null) OnActivate(b.Obj);
                     }
+                    _pressBox = b;
+                    _pressPos = e.mousePosition;
+                    _dragLast = e.mousePosition;
+                    _dragMoved = false;
                     e.Use();
+                    return;
+                }
+            }
+
+            if (e.type == EventType.MouseDrag && e.button == 0 && _pressBox != null)
+            {
+                if (!_dragMoved && (e.mousePosition - _pressPos).sqrMagnitude > 16f) _dragMoved = true;
+                if (_dragMoved)
+                {
+                    Box b = _pressBox;
+                    if (b.Obj != null)
+                    {
+                        Vector2 d = (e.mousePosition - _dragLast) / _zoom;
+                        Vector2 off;
+                        if (!_offsets.TryGetValue(b.Obj, out off)) off = Vector2.zero;
+                        off += d;
+                        _offsets[b.Obj] = off;
+                        b.X += d.x;
+                        b.Y += d.y;
+                    }
+                    _dragLast = e.mousePosition;
+                    e.Use();
+                    return;
                 }
             }
 
             // Pan and zoom
-            if (e.type == EventType.MouseDown && local.Contains(e.mousePosition) && (e.button == 0 || e.button == 1 || e.button == 2))
+            if (e.type == EventType.MouseDown && local.Contains(e.mousePosition) && _pressBox == null
+                && (e.button == 0 || e.button == 1 || e.button == 2))
             {
                 _panning = true;
                 _panMouse0 = e.mousePosition;
@@ -538,9 +682,11 @@ namespace TFM.App
                 _pan = _pan0 - (e.mousePosition - _panMouse0) / _zoom;
                 e.Use();
             }
-            else if (e.rawType == EventType.MouseUp && _panning)
+            else if (e.rawType == EventType.MouseUp)
             {
                 _panning = false;
+                _pressBox = null;
+                _dragMoved = false;
             }
             else if (e.type == EventType.ScrollWheel && local.Contains(e.mousePosition))
             {
@@ -550,10 +696,11 @@ namespace TFM.App
                 _pan = before - e.mousePosition / _zoom;
                 e.Use();
             }
-            GUI.EndGroup();
-
-            if (_all.Count == 0)
-                GUI.Label(new Rect(canvas.x + 10f, canvas.y + 10f, canvas.width - 20f, 40f), "This dialogue has no nodes.", GuiUtil.Note);
+            else if (e.type == EventType.KeyDown && e.keyCode == KeyCode.Escape && LinkMode)
+            {
+                LinkMode = false;
+                e.Use();
+            }
         }
 
         void DoFit(Rect canvas)
