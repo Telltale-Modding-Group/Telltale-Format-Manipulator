@@ -55,3 +55,5 @@ The stirngs for game logic must be guessed or brute-forced or found in lua. Lua 
 * Add multiple options for scaling elements (some elements do not scale)
 
 * if a key is guessed you can no longer find it by hash, only by name
+
+* add guessed logic strings
