@@ -53,3 +53,5 @@ Make dlog building UI a lot better, fix errors with arrows, remove node position
 Add direct landb editing as well as porting of missing strings
 
 Add multiple options for scaling elements (some elements do not scale)
+
+* if a key is guessed you can no longer find it by hash, only by name
