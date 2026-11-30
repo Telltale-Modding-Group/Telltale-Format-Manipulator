@@ -42,16 +42,16 @@ The stirngs for game logic must be guessed or brute-forced or found in lua. Lua 
 
 ### TODO:
 
-Solve dev notes
+* Solve dev notes
 
-Fix 4k text sizes
+* Fix 4k text sizes
 
-Arrow keys scroll in lists
+* Arrow keys scroll in lists
 
-Make dlog building UI a lot better, fix errors with arrows, remove node position resets
+* Make dlog building UI a lot better, fix errors with arrows, remove node position resets
 
-Add direct landb editing as well as porting of missing strings
+* Add direct landb editing as well as porting of missing strings
 
-Add multiple options for scaling elements (some elements do not scale)
+* Add multiple options for scaling elements (some elements do not scale)
 
 * if a key is guessed you can no longer find it by hash, only by name
