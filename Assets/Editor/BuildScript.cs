@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Linq;
 using UnityEditor;
 using UnityEditor.Build.Reporting;
 using UnityEngine;
@@ -45,6 +44,12 @@ public static class BuildScript
             return;
         }
 
+        // The post-build step below does this too, but Unity 2023.1 did not run that callback in
+        // this project (0.2 and 0.3 were built without the dumps or the CustomNames folder), so
+        // the menu and CLI builds copy here as well and do not depend on it. Running it twice is
+        // harmless: every file is copied with overwrite.
+        CopyPlayerSideFiles(Path.Combine(outDir, ExeName));
+
         if (Application.isBatchMode) EditorApplication.Exit(0);
     }
 
@@ -58,20 +63,69 @@ public static class BuildScript
 
     // The archive name dumps are read from disk at runtime, so they have to sit next to the
     // player. A player only ships StreamingAssets as loose files, and the dumps intentionally do
-    // not live there in the project, so every build - from this menu or File > Build - copies
-    // them into <exe>_Data/StreamingAssets/Names.
+    // not live there in the project, so every build copies them into
+    // <exe>_Data/StreamingAssets/Names.
     const string NameDumpSource = "Assets/Resources/Names";
 
-    [UnityEngine.Scripting.Preserve]
-    class CopyNameDumpsStep : UnityEditor.Build.IPostprocessBuildWithReport
+    /// <summary>
+    /// Everything the player needs beside the .exe: the archive name dumps and an empty
+    /// CustomNames folder. Safe to call more than once for the same build. Each part reports its
+    /// own failure, so one going wrong does not silently skip the other.
+    /// </summary>
+    public static void CopyPlayerSideFiles(string exePath)
     {
-        public int callbackOrder { get { return 0; } }
+        if (string.IsNullOrEmpty(exePath)) return;
+        CopyNameDumps(exePath);
+        WriteCustomNamesFolder(exePath);
+    }
 
-        public void OnPostprocessBuild(BuildReport report)
+    /// <summary>
+    /// Copies <see cref="NameDumpSource"/> into &lt;exe&gt;_Data/StreamingAssets/Names, keeping the
+    /// folder structure. Returns how many files were copied, or -1 when it failed.
+    /// </summary>
+    static int CopyNameDumps(string exePath)
+    {
+        if (string.IsNullOrEmpty(exePath)) return -1;
+        try
         {
-            if (report.summary.result != BuildResult.Succeeded) return;
-            CopyNameDumps(report.summary.outputPath);
-            WriteCustomNamesFolder(report.summary.outputPath);
+            // A relative path would land the copy in the editor's working directory.
+            exePath = Path.GetFullPath(exePath);
+
+            string root = Directory.GetParent(Application.dataPath).FullName;
+            string src = Path.Combine(root, NameDumpSource);
+            if (!Directory.Exists(src))
+            {
+                Debug.LogError("[Build] No name dumps at " + src
+                               + "; the built player will show file references as hashes.");
+                return -1;
+            }
+
+            string dataDir = Path.Combine(Path.GetDirectoryName(exePath),
+                Path.GetFileNameWithoutExtension(exePath) + "_Data");
+            string dst = Path.Combine(Path.Combine(dataDir, "StreamingAssets"), "Names");
+
+            string[] files = Directory.GetFiles(src, "*.bin", SearchOption.AllDirectories);
+            int copied = 0;
+            for (int i = 0; i < files.Length; i++)
+            {
+                string rel = files[i].Substring(src.Length).TrimStart('\\', '/');
+                string target = Path.Combine(dst, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(target));
+                File.Copy(files[i], target, true);
+                copied++;
+            }
+
+            if (copied == 0)
+                Debug.LogError("[Build] Found no *.bin name dumps under " + src
+                               + "; the built player will show file references as hashes.");
+            else
+                Debug.Log("[Build] Copied " + copied + " name dumps to " + dst);
+            return copied;
+        }
+        catch (Exception e)
+        {
+            Debug.LogError("[Build] Copying the name dumps failed: " + e);
+            return -1;
         }
     }
 
@@ -84,39 +138,48 @@ public static class BuildScript
     public static void WriteCustomNamesFolder(string exePath)
     {
         if (string.IsNullOrEmpty(exePath)) return;
-        string dir = Path.Combine(Path.GetDirectoryName(exePath), TFM.Core.CustomNameStore.FolderName);
-        if (Directory.Exists(dir)) Directory.Delete(dir, true);
-        Directory.CreateDirectory(dir);
-        File.WriteAllText(Path.Combine(dir, TFM.Core.CustomNameStore.DefaultFileName), "", new System.Text.UTF8Encoding(false));
-        Debug.Log("[Build] Wrote an empty " + TFM.Core.CustomNameStore.FolderName + "/"
-                  + TFM.Core.CustomNameStore.DefaultFileName + " next to " + Path.GetFileName(exePath));
-    }
-
-    static void CopyNameDumps(string exePath)
-    {
-        if (string.IsNullOrEmpty(exePath)) return;
-
-        string root = Directory.GetParent(Application.dataPath).FullName;
-        string src = Path.Combine(root, NameDumpSource);
-        if (!Directory.Exists(src))
+        try
         {
-            Debug.LogWarning("[Build] No name dumps at " + NameDumpSource + "; file references will show as hashes.");
+            exePath = Path.GetFullPath(exePath);
+            string dir = Path.Combine(Path.GetDirectoryName(exePath), TFM.Core.CustomNameStore.FolderName);
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, TFM.Core.CustomNameStore.DefaultFileName), "", new System.Text.UTF8Encoding(false));
+            Debug.Log("[Build] Wrote an empty " + TFM.Core.CustomNameStore.FolderName + "/"
+                      + TFM.Core.CustomNameStore.DefaultFileName + " next to " + Path.GetFileName(exePath));
+        }
+        catch (Exception e)
+        {
+            Debug.LogError("[Build] Writing the " + TFM.Core.CustomNameStore.FolderName
+                           + " folder failed: " + e);
+        }
+    }
+}
+
+/// <summary>
+/// Copies the name dumps after any build, including File > Build, which does not go through
+/// <see cref="BuildScript.BuildWindows64"/>. Public and top level on purpose: as a private class
+/// nested inside BuildScript, Unity 2023.1 never ran it in this project (0.2 and 0.3 shipped
+/// without the dumps), while Unity 6 did. BuildWindows64 calls the same code itself as a second
+/// safeguard, so a release build only goes without names if both paths fail - and then with an
+/// error in the console, not silently.
+/// </summary>
+[UnityEngine.Scripting.Preserve]
+public class CopyNameDumpsStep : UnityEditor.Build.IPostprocessBuildWithReport
+{
+    public int callbackOrder { get { return 0; } }
+
+    public void OnPostprocessBuild(BuildReport report)
+    {
+        string exePath = report.summary.outputPath;
+        Debug.Log("[Build] Post-build step (" + report.summary.result + ") for '" + exePath + "'");
+        if (report.summary.result != BuildResult.Succeeded) return;
+        if (string.IsNullOrEmpty(exePath))
+        {
+            Debug.LogError("[Build] The build report has no output path, so the name dumps and the "
+                           + TFM.Core.CustomNameStore.FolderName + " folder were not copied.");
             return;
         }
-
-        string dataDir = Path.Combine(Path.GetDirectoryName(exePath),
-            Path.GetFileNameWithoutExtension(exePath) + "_Data");
-        string dst = Path.Combine(Path.Combine(dataDir, "StreamingAssets"), "Names");
-
-        int copied = 0;
-        foreach (string file in Directory.GetFiles(src, "*.bin", SearchOption.AllDirectories))
-        {
-            string rel = file.Substring(src.Length).TrimStart('\\', '/');
-            string target = Path.Combine(dst, rel);
-            Directory.CreateDirectory(Path.GetDirectoryName(target));
-            File.Copy(file, target, true);
-            copied++;
-        }
-        Debug.Log("[Build] Copied " + copied + " name dumps to " + dst);
+        BuildScript.CopyPlayerSideFiles(exePath);
     }
 }

@@ -39,3 +39,21 @@ logic_game*.prop files in each episode contain game logic hashes, but no strings
 The stirngs for game logic must be guessed or brute-forced or found in lua. Lua files such as NextTimeOn and statistics seem to contain a number of useful references.
 
 .prop editor may need some more work to support more container types.
+
+### TODO:
+
+* Solve dev notes
+
+* Fix 4k text sizes
+
+* Arrow keys scroll in lists
+
+* Make dlog building UI a lot better, fix errors with arrows, remove node position resets
+
+* Add direct landb editing as well as porting of missing strings
+
+* Add multiple options for scaling elements (some elements do not scale)
+
+* if a key is guessed you can no longer find it by hash, only by name
+
+* add guessed logic strings
